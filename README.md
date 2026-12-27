@@ -28,6 +28,11 @@ Shanghai Jiao Tong University
 
 </div>
 
+<p align="center">
+  <strong>🚀 New · <a href="https://github.com/wlfeng0509/Fast-SAM3D/tree/Fast-SAM3Dv2">Fast-SAM3Dv2</a></strong>
+  &nbsp; 3.08× for objects · 2.11× for scenes vs. SAM3D &nbsp; <a href="https://arxiv.org/abs/2612.25956">Paper ↗</a>
+</p>
+
 ---
 
 <p align="center">
@@ -68,6 +73,12 @@ Shanghai Jiao Tong University
 ---
 
 ## 📰 News
+- **[2026.12.16]** 🚀 Our new [Fast-SAM3Dv2 paper](https://arxiv.org/abs/2612.25956) reports **3.08× speedup for single objects** (31.04 s → 10.10 s) and **2.11× for scenes** (462.3 s → 218.8 s) over SAM3D. [View the Fast-SAM3Dv2 branch](https://github.com/wlfeng0509/Fast-SAM3D/tree/Fast-SAM3Dv2) · [Results in Table II](https://arxiv.org/pdf/2612.25956#page=10)
+
+<p align="center">
+  <a href="https://github.com/wlfeng0509/Fast-SAM3D/tree/Fast-SAM3Dv2"><img src="assets/fast-sam3dv2.png" width="92%" alt="Input, SAM3D and Fast-SAM3Dv2 reconstructions from Figure 10, with average object and scene timings from Table II."></a>
+</p>
+
 - **[2026.05.23]**  🎉🎉🎉**Fast-TRELLIS** :the implementation of Fast-SAM3D in TRELLIS released. You can switch to the [`Fast-TRELLIS` branch](https://github.com/wlfeng0509/Fast-SAM3D/tree/Fast-TRELLIS) or [click here](https://github.com/mingqiangWu/Fast-TRELLIS).
 - **[2026.05.22]**  A Gradio-based user demo is now available
 - **[2026.05.01]** 🎉 Accepted by ICML 2026.
