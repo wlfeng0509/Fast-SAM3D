@@ -1,42 +1,31 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
-import os
-import sys
-# not ideal to put that here
-os.environ["CUDA_HOME"] = os.environ["CONDA_PREFIX"]
-os.environ["LIDRA_SKIP_INIT"] = "true"
+"""Shared SAM 3D Objects inference, mask loading and scene composition."""
 
-project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.append(project_root)
-print(project_root)
-
-
-from typing import Union, Optional, List, Callable
-import numpy as np
-from PIL import Image
-from omegaconf import OmegaConf, DictConfig, ListConfig
-from hydra.utils import instantiate, get_method
-import torch
+import builtins
 import math
-import utils3d
+import os
 import shutil
 import subprocess
-import seaborn as sns
-from PIL import Image
-import numpy as np
-import gradio as gr
-import matplotlib.pyplot as plt
+import sys
 from copy import deepcopy
-# from kaolin.visualize import IpyTurntableVisualizer
-# from kaolin.render.camera import Camera, CameraExtrinsics, PinholeIntrinsics
-import builtins
-from pytorch3d.transforms import quaternion_multiply, quaternion_invert
+from pathlib import Path
+from typing import Callable, List, Optional, Union
 
-import sam3d_objects  # REMARK(Pierre) : do not remove this import
+import numpy as np
+from hydra.utils import get_method, instantiate
+from omegaconf import DictConfig, ListConfig
+from PIL import Image
+
+# Prefer this checkout over any installed version of sam3d_objects.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if "CONDA_PREFIX" in os.environ:
+    os.environ.setdefault("CUDA_HOME", os.environ["CONDA_PREFIX"])
+os.environ.setdefault("LIDRA_SKIP_INIT", "true")
+
+import torch
+
+from sam3d_objects.acceleration.spectrum_2d import calculate_hfer_robust
 from sam3d_objects.pipeline.inference_pipeline_pointmap import InferencePipelinePointMap
-from sam3d_objects.model.backbone.tdfy_dit.utils import render_utils
-from sam3d_objects.utils.visualization import SceneVisualizer
-
-from fft.fft2d import calculate_hfer_robust
 
 
 __all__ = ["Inference"]
@@ -87,42 +76,27 @@ BLACKLIST_FILTERS = [
 
 class Inference:
 
-    def __init__(self, config: DictConfig,compile: bool = False, args =None):
-        
+    def __init__(self, config: DictConfig, compile: bool = False, args=None):
+
         config.rendering_engine = "pytorch3d"  # overwrite to disable nvdiffrast
-        config.compile_model = compile 
+        config.compile_model = compile
         check_hydra_safety(config, WHITELIST_FILTERS, BLACKLIST_FILTERS)
 
-        # print(args)
-        # import pdb;pdb.set_trace()
-        self._pipeline: InferencePipelinePointMap = instantiate(config) 
+        self._pipeline: InferencePipelinePointMap = instantiate(config)
 
-    
-    def get_hfer(self,hfer):
+    def get_hfer(self, hfer):
         self.hfer_2d = hfer
         self._pipeline.hfer_2d = hfer
 
-    def get_params(self,args):
-        args_dict = vars(args) 
-        
-        ss_params = {k: v for k, v in args_dict.items() if k.startswith("ss_")}
-        slat_params = {k: v for k, v in args_dict.items() if k.startswith("slat_")}
-        mesh_params = {k: v for k, v in args_dict.items() if k.startswith("mesh_")}
-        enable_mesh = args.enable_mesh_aggregation
-
-        self._pipeline.ss_params = ss_params 
-        self._pipeline.slat_params = slat_params
-        self._pipeline.mesh_params = mesh_params
-        self._pipeline.enable_mesh = enable_mesh
-
-        print("SS_params ", self._pipeline.ss_params )
-        print("Slat_params", self._pipeline.slat_params )
-        print("Mesh_params ", self._pipeline.mesh_params )
-        print("Enable_mesh", self._pipeline.enable_mesh )
-     
+    def get_params(self, args):
+        for prefix in ("ss", "slat", "mesh"):
+            params = {k: v for k, v in vars(args).items() if k.startswith(prefix + "_")}
+            setattr(self._pipeline, prefix + "_params", params)
+        self._pipeline.enable_mesh = args.enable_mesh_aggregation
 
     def merge_mask_to_rgba(self, image, mask):
-        mask = mask.astype(np.uint8) * 255
+        image = np.asarray(image)
+        mask = np.asarray(mask, dtype=bool).astype(np.uint8) * 255
         mask = mask[..., None]
         # embed mask in alpha channel
         rgba_image = np.concatenate([image[..., :3], mask], axis=-1)
@@ -130,12 +104,12 @@ class Inference:
 
     def __call__(
         self,
-        image: Union[Image.Image, np.ndarray], # image
-        mask: Optional[Union[None, Image.Image, np.ndarray]], # mask
+        image: Union[Image.Image, np.ndarray],
+        mask: Union[Image.Image, np.ndarray],
         seed: Optional[int] = None,
         pointmap=None,
     ) -> dict:
-        
+
         image = self.merge_mask_to_rgba(image, mask)
 
         return self._pipeline.run(
@@ -145,13 +119,16 @@ class Inference:
             stage1_only=False,
             with_mesh_postprocess=False,
             with_texture_baking=False,
-            with_layout_postprocess=True, 
-            use_vertex_color=True, 
+            with_layout_postprocess=True,
+            use_vertex_color=True,
             stage1_inference_steps=None,
             pointmap=pointmap,
         )
 
+
 def _yaw_pitch_r_fov_to_extrinsics_intrinsics(yaws, pitchs, rs, fovs):
+    import utils3d
+
     is_list = isinstance(yaws, list)
     if not is_list:
         yaws = [yaws]
@@ -195,16 +172,16 @@ def render_video(
     resolution=512,
     bg_color=(0, 0, 0),
     num_frames=300,
-    r=2.0, 
+    r=2.0,
     fov=40,
-    pitch_deg=0, 
+    pitch_deg=0,
     yaw_start_deg=-90,
     **kwargs,
 ):
 
-    yaws = (
-        torch.linspace(0, 2 * torch.pi, num_frames) + math.radians(yaw_start_deg)
-    ).tolist()
+    from sam3d_objects.model.backbone.tdfy_dit.utils import render_utils
+
+    yaws = (torch.linspace(0, 2 * torch.pi, num_frames) + math.radians(yaw_start_deg)).tolist()
     pitch = [math.radians(pitch_deg)] * num_frames
 
     extr, intr = _yaw_pitch_r_fov_to_extrinsics_intrinsics(yaws, pitch, r, fov)
@@ -221,8 +198,7 @@ def render_video(
 def ready_gaussian_for_video_rendering(scene_gs, in_place=False, fix_alignment=False):
     if fix_alignment:
         scene_gs = _fix_gaussian_alignment(scene_gs, in_place=in_place)
-    scene_gs = normalized_gaussian(scene_gs, in_place=fix_alignment)
-    return scene_gs
+    return normalized_gaussian(scene_gs, in_place=in_place or fix_alignment)
 
 
 def _fix_gaussian_alignment(scene_gs, in_place=False):
@@ -254,9 +230,7 @@ def normalized_gaussian(scene_gs, in_place=False, outlier_percentile=None):
     orig_scale = scene_gs.get_scaling
 
     active_mask = (scene_gs.get_opacity > 0.9).squeeze()
-    inv_scale = (
-        orig_xyz[active_mask].max(dim=0)[0] - orig_xyz[active_mask].min(dim=0)[0]
-    ).max()
+    inv_scale = (orig_xyz[active_mask].max(dim=0)[0] - orig_xyz[active_mask].min(dim=0)[0]).max()
     norm_scale = orig_scale / inv_scale
     norm_xyz = orig_xyz / inv_scale
 
@@ -284,65 +258,44 @@ def normalized_gaussian(scene_gs, in_place=False, outlier_percentile=None):
 
 
 def make_scene(*outputs, in_place=False):
-    if not in_place:
-        outputs = [deepcopy(output) for output in outputs]
+    from pytorch3d.transforms import quaternion_invert, quaternion_multiply, quaternion_to_matrix
+    from sam3d_objects.data.dataset.tdfy.transforms_3d import compose_transform
 
-    all_outs = []
+    if not outputs:
+        raise ValueError("Scene composition needs at least one reconstructed object.")
+
+    gaussians = []
     minimum_kernel_size = float("inf")
     for output in outputs:
-        # move gaussians to scene frame of reference
-        PC = SceneVisualizer.object_pointcloud(
-            points_local=output["gaussian"][0].get_xyz.unsqueeze(0),
-            quat_l2c=output["rotation"],
-            trans_l2c=output["translation"],
-            scale_l2c=output["scale"],
-        )
-        output["gaussian"][0].from_xyz(PC.points_list()[0])
-        # must ... ROTATE
-        output["gaussian"][0].from_rotation(
-            quaternion_multiply(
-                quaternion_invert(output["rotation"]),
-                output["gaussian"][0].get_rotation,
-            )
-        )
-        scale = output["gaussian"][0].get_scaling
-        adjusted_scale = scale * output["scale"]
-        assert (
-            output["scale"][0, 0].item()
-            == output["scale"][0, 1].item()
-            == output["scale"][0, 2].item()
-        )
-        output["gaussian"][0].mininum_kernel_size *= output["scale"][0, 0].item()
-        adjusted_scale = torch.maximum(
-            adjusted_scale,
-            torch.tensor(
-                output["gaussian"][0].mininum_kernel_size * 1.1,
-                device=adjusted_scale.device,
-            ),
-        )
-        output["gaussian"][0].from_scaling(adjusted_scale)
-        minimum_kernel_size = min(
-            minimum_kernel_size,
-            output["gaussian"][0].mininum_kernel_size,
-        )
-        all_outs.append(output)
+        gaussian = output["gaussian"][0]
+        if not in_place:
+            gaussian = deepcopy(gaussian)
 
-    # merge gaussians
-    scene_gs = all_outs[0]["gaussian"][0]
+        # Transform positions directly, without creating a colored Pointclouds wrapper.
+        rotation, scale = output["rotation"], output["scale"]
+        sx, sy, sz = scale[0].tolist()
+        if not sx == sy == sz:
+            raise ValueError("Scene composition expects isotropic object scale.")
+        transform = compose_transform(
+            scale=scale, rotation=quaternion_to_matrix(rotation), translation=output["translation"]
+        )
+        gaussian.from_xyz(transform.transform_points(gaussian.get_xyz.unsqueeze(0))[0])
+        gaussian.from_rotation(
+            quaternion_multiply(quaternion_invert(rotation), gaussian.get_rotation)
+        )
+        adjusted_scale = gaussian.get_scaling * scale
+        gaussian.mininum_kernel_size *= sx
+        gaussian.from_scaling(adjusted_scale.clamp_min(gaussian.mininum_kernel_size * 1.1))
+        minimum_kernel_size = min(minimum_kernel_size, gaussian.mininum_kernel_size)
+        gaussians.append(gaussian)
+
+    # Concatenate each field once to avoid quadratic copying in large scenes.
+    scene_gs = gaussians[0]
     scene_gs.mininum_kernel_size = minimum_kernel_size
-    for out in all_outs[1:]:
-        out_gs = out["gaussian"][0]
-        scene_gs._xyz = torch.cat([scene_gs._xyz, out_gs._xyz], dim=0)
-        scene_gs._features_dc = torch.cat(
-            [scene_gs._features_dc, out_gs._features_dc], dim=0
-        )
-        scene_gs._scaling = torch.cat([scene_gs._scaling, out_gs._scaling], dim=0)
-        scene_gs._rotation = torch.cat([scene_gs._rotation, out_gs._rotation], dim=0)
-        scene_gs._opacity = torch.cat([scene_gs._opacity, out_gs._opacity], dim=0)
-
+    if len(gaussians) > 1:
+        for key in ("_xyz", "_features_dc", "_scaling", "_rotation", "_opacity"):
+            setattr(scene_gs, key, torch.cat([getattr(g, key) for g in gaussians], dim=0))
     return scene_gs
-
-
 
 
 def check_target(
@@ -375,92 +328,41 @@ def check_hydra_safety(
 
 
 def load_image(path):
-    image = Image.open(path)
-    image = np.array(image)
-    image = image.astype(np.uint8)
-    return image
+    with Image.open(path) as image:
+        return np.array(image, dtype=np.uint8)
 
 
 def load_mask(path):
     mask = load_image(path)
-    mask = mask > 0
     if mask.ndim == 3:
         mask = mask[..., -1]
-    return mask
+    return mask > 0
 
 
 def load_single_mask(folder_path, index=0, extension=".png"):
-    masks = load_masks(folder_path, [index], extension)
-    return masks[0]
+    return load_mask(Path(folder_path) / f"{index}{extension}")
+
+
+def _mask_paths(folder_path, indices_list, extension):
+    folder = Path(folder_path)
+    if indices_list:
+        for idx in indices_list:
+            path = folder / f"{idx}{extension}"
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            yield path
+    else:
+        idx = 0
+        while (path := folder / f"{idx}{extension}").is_file():
+            yield path
+            idx += 1
 
 
 def load_masks(folder_path, indices_list=None, extension=".png"):
-    masks = []
-    indices_list = [] if indices_list is None else list(indices_list)
-    if not len(indices_list) > 0:  # get all all masks if not provided
-        idx = 0
-        while os.path.exists(os.path.join(folder_path, f"{idx}{extension}")):
-            indices_list.append(idx)
-            idx += 1
-
-    for idx in indices_list:
-        mask_path = os.path.join(folder_path, f"{idx}{extension}")
-        assert os.path.exists(mask_path), f"Mask path {mask_path} does not exist"
-        mask = load_mask(mask_path)
-        masks.append(mask)
-    return masks
-
+    return [load_mask(p) for p in _mask_paths(folder_path, indices_list, extension)]
 
 
 def load_hfers(folder_path, indices_list=None, extension=".png"):
-    hfers = []
-    indices_list = [] if indices_list is None else list(indices_list)
-    if not len(indices_list) > 0:  # get all all masks if not provided
-        idx = 0
-        while os.path.exists(os.path.join(folder_path, f"{idx}{extension}")):
-            indices_list.append(idx)
-            idx += 1
-
-    for idx in indices_list:
-        mask_path = os.path.join(folder_path, f"{idx}{extension}")
-        assert os.path.exists(mask_path), f"Mask path {mask_path} does not exist"
-
-        hfer = calculate_hfer_robust(mask_path)
-        hfers.append(hfer)
-    return hfers
-
-
-def display_image(image, masks=None):
-    def imshow(image, ax):
-        ax.axis("off")
-        ax.imshow(image)
-
-    grid = (1, 1) if masks is None else (2, 2)
-    fig, axes = plt.subplots(*grid)
-    if masks is not None:
-        mask_colors = sns.color_palette("husl", len(masks))
-        black_image = np.zeros_like(image[..., :3], dtype=float)  # 
-        mask_display = np.copy(black_image)
-        mask_union = np.zeros_like(image[..., :3])
-        for i, mask in enumerate(masks):
-            mask_display[mask] = mask_colors[i]
-            mask_union |= mask[..., None] if mask.ndim == 2 else mask
-        imshow(black_image, axes[0, 1])
-        imshow(mask_display, axes[1, 0])
-        imshow(image * mask_union, axes[1, 1])
-
-    image_axe = axes if masks is None else axes[0, 0]
-    imshow(image, image_axe)
-
-    fig.tight_layout(pad=0)
-    fig.show()
-
-
-def interactive_visualizer(ply_path):
-    with gr.Blocks() as demo:
-        gr.Markdown("# 3D Gaussian Splatting (black-screen loading might take a while)")
-        gr.Model3D(
-            value=ply_path,  
-            label="3D Scene",
-        )
-    demo.launch(share=True)
+    return [
+        calculate_hfer_robust(str(p)) for p in _mask_paths(folder_path, indices_list, extension)
+    ]

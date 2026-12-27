@@ -10,6 +10,8 @@ from .serialized_attn import (
     sparse_serialized_scaled_dot_product_self_attention,
 )
 from .windowed_attn import sparse_windowed_scaled_dot_product_self_attention
+from .fft_random_block_attn import fft_random_block_sparse_attention
+from .block_sparse.ops import try_normalize_qk_
 from ...attention import RotaryPositionEmbedder
 
 
@@ -22,13 +24,12 @@ class SparseMultiHeadRMSNorm(nn.Module):
     def forward(
         self, x: Union[SparseTensor, torch.Tensor]
     ) -> Union[SparseTensor, torch.Tensor]:
-        x_type = x.dtype
-        x = x.float()
-        if isinstance(x, SparseTensor):
-            x = x.replace(F.normalize(x.feats, dim=-1))
-        else:
-            x = F.normalize(x, dim=-1)
-        return (x * self.gamma * self.scale).to(x_type)
+        # Gamma already broadcasts across tokens. Applying it directly avoids
+        # materializing one copy per sparse token via sparse_batch_broadcast.
+        feats = x.feats if isinstance(x, SparseTensor) else x
+        norm = F.normalize(feats.float(), dim=-1)
+        out = (norm * self.gamma * self.scale).to(feats.dtype)
+        return x.replace(out) if isinstance(x, SparseTensor) else out
 
 
 class SparseMultiHeadAttention(nn.Module):
@@ -38,7 +39,9 @@ class SparseMultiHeadAttention(nn.Module):
         num_heads: int,
         ctx_channels: Optional[int] = None,
         type: Literal["self", "cross"] = "self",
-        attn_mode: Literal["full", "serialized", "windowed"] = "full",
+        attn_mode: Literal[
+            "full", "serialized", "windowed", "fft_random_block"
+        ] = "full",
         window_size: Optional[int] = None,
         shift_sequence: Optional[int] = None,
         shift_window: Optional[Tuple[int, int, int]] = None,
@@ -54,6 +57,7 @@ class SparseMultiHeadAttention(nn.Module):
             "full",
             "serialized",
             "windowed",
+            "fft_random_block",
         ], f"Invalid attention mode: {attn_mode}"
         assert (
             type == "self" or attn_mode == "full"
@@ -72,6 +76,8 @@ class SparseMultiHeadAttention(nn.Module):
         self.serialize_mode = serialize_mode
         self.use_rope = use_rope
         self.qk_rms_norm = qk_rms_norm
+        self.fft_random_block_layout = None
+        self.fft_random_block_layer_index = 0
 
         if self._type == "self":
             self.to_qkv = nn.Linear(channels, channels * 3, bias=qkv_bias)
@@ -87,6 +93,11 @@ class SparseMultiHeadAttention(nn.Module):
 
         if use_rope:
             self.rope = RotaryPositionEmbedder(channels)
+
+    def configure_fft_random_block_layout(self, layout, layer_index=0):
+        self.fft_random_block_layout = layout
+        self.fft_random_block_layer_index = int(layer_index)
+        self.attn_mode = "fft_random_block" if layout is not None else "full"
 
     @staticmethod
     def _linear(
@@ -116,11 +127,35 @@ class SparseMultiHeadAttention(nn.Module):
         x_feats = x_feats.reshape(*x_feats.shape[:2], num_fused, self.num_heads, -1)
         return x.replace(x_feats.squeeze(0)) if isinstance(x, SparseTensor) else x_feats
 
-    def _rope(self, qkv: SparseTensor) -> SparseTensor:
-        q, k, v = qkv.feats.unbind(dim=1)  # [T, H, C]
-        q, k = self.rope(q, k, qkv.coords[:, 1:])
-        qkv = qkv.replace(torch.stack([q, k, v], dim=1))
-        return qkv
+    def _transform_qkv(self, qkv: SparseTensor) -> SparseTensor:
+        layout = self.fft_random_block_layout
+        if (
+            self.qk_rms_norm
+            and not self.use_rope
+            and layout is not None
+            and not layout.get("dense_fallback", False)
+            and layout["kernel"] != "packed"
+            and try_normalize_qk_(
+                qkv.feats, layout, self.q_rms_norm.gamma, self.k_rms_norm.gamma
+            )
+        ):
+            return qkv
+        # Keep the views local. In particular, V owns a reference to the
+        # unnormalized QKV storage, which can be released before attention.
+        q, k, v = qkv.feats.unbind(dim=1)
+        if self.use_rope:
+            q, k = self.rope(q, k, qkv.coords[:, 1:])
+        if self.qk_rms_norm:
+            q, k = self.q_rms_norm(q), self.k_rms_norm(k)
+        return qkv.replace(torch.stack((q, k, v), dim=1))
+
+    def _normalize_kv(self, kv):
+        if isinstance(kv, SparseTensor):
+            k, v = kv.feats.unbind(dim=1)
+            return kv.replace(torch.stack((self.k_rms_norm(k), v), dim=1))
+        # Dense cross-attention context includes the batch dimension.
+        k, v = kv.unbind(dim=2)
+        return torch.stack((self.k_rms_norm(k), v), dim=2)
 
     def forward(
         self,
@@ -130,13 +165,8 @@ class SparseMultiHeadAttention(nn.Module):
         if self._type == "self":
             qkv = self._linear(self.to_qkv, x)
             qkv = self._fused_pre(qkv, num_fused=3)
-            if self.use_rope:
-                qkv = self._rope(qkv)
-            if self.qk_rms_norm:
-                q, k, v = qkv.unbind(dim=1)
-                q = self.q_rms_norm(q)
-                k = self.k_rms_norm(k)
-                qkv = qkv.replace(torch.stack([q.feats, k.feats, v.feats], dim=1))
+            if self.use_rope or self.qk_rms_norm:
+                qkv = self._transform_qkv(qkv)
 
             if self.attn_mode == "full":
                 h = sparse_scaled_dot_product_attention(qkv)
@@ -149,11 +179,29 @@ class SparseMultiHeadAttention(nn.Module):
                     shift_sequence=self.shift_sequence,
                     shift_window=self.shift_window,
                 )
-                
+
             elif self.attn_mode == "windowed":
                 h = sparse_windowed_scaled_dot_product_self_attention(
                     qkv, self.window_size, shift_window=self.shift_window
                 )
+            elif self.attn_mode == "fft_random_block":
+                if self.fft_random_block_layout is None:
+                    raise RuntimeError(
+                        "FFT random block sparse attention is enabled without a layout."
+                    )
+                if self.fft_random_block_layout.get("dense_fallback", False):
+                    h = sparse_scaled_dot_product_attention(qkv)
+                else:
+                    h = fft_random_block_sparse_attention(
+                        qkv,
+                        self.fft_random_block_layout,
+                        self.fft_random_block_layer_index,
+                        presorted=bool(
+                            self.fft_random_block_layout.get(
+                                "features_presorted", False
+                            )
+                        ),
+                    )
         else:
             q = self._linear(self.to_q, x)
             q = self._reshape_chs(q, (self.num_heads, -1))
@@ -161,9 +209,7 @@ class SparseMultiHeadAttention(nn.Module):
             kv = self._fused_pre(kv, num_fused=2)
             if self.qk_rms_norm:
                 q = self.q_rms_norm(q)
-                k, v = kv.unbind(dim=1)
-                k = self.k_rms_norm(k)
-                kv = kv.replace(torch.stack([k.feats, v.feats], dim=1))
+                kv = self._normalize_kv(kv)
             h = sparse_scaled_dot_product_attention(q, kv)
         h = self._reshape_chs(h, (-1,))
         h = self._linear(self.to_out, h)

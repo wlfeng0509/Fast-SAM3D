@@ -20,11 +20,37 @@ ROOT = Path(__file__).resolve().parent
 OUTPUT_ROOT = ROOT / "demo_outputs"
 INFER_SCRIPT = ROOT / "notebook" / "infer.py"
 SCENE_INFER_SCRIPT = ROOT / "notebook" / "infer_scene.py"
-DEFAULT_SCENE_DIR = ROOT / "notebook" / "images" / "shutterstock_stylish_kidsroom_1640806567"
-DEFAULT_IMAGE_PATH = DEFAULT_SCENE_DIR / "image.png"
-DEFAULT_MASK_PATH = DEFAULT_SCENE_DIR / "14.png"
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 MAX_SCENE_OBJECT_PREVIEWS = 48
+
+
+def _project_path(path):
+    return (ROOT / Path(path).expanduser()).resolve()
+
+
+EXAMPLES_ROOT = _project_path(os.getenv("FASTSAM3D_EXAMPLES") or "notebook/images")
+
+
+def _default_scene(directory):
+    """Accept a single scene or a collection of scene directories."""
+    if not directory.is_dir():
+        return ""
+    for scene in (directory, *sorted(directory.iterdir())):
+        if (scene / "image.png").is_file() and (scene / "0.png").is_file():
+            return str(scene.relative_to(ROOT) if scene.is_relative_to(ROOT) else scene)
+    return ""
+
+
+DEFAULT_SCENE_DIR = _default_scene(EXAMPLES_ROOT)
+
+
+def _inference_env():
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
+    checkpoints = _project_path(env.get("FASTSAM3D_CHECKPOINTS") or "checkpoints")
+    env["FASTSAM3D_CHECKPOINTS"] = str(checkpoints)
+    env.setdefault("TORCH_HOME", str(checkpoints / "torch-cache"))
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
 
 
 def _timestamp():
@@ -35,10 +61,6 @@ def _new_session_dir(prefix):
     session_dir = OUTPUT_ROOT / f"{prefix}_{_timestamp()}_{uuid.uuid4().hex[:8]}"
     session_dir.mkdir(parents=True, exist_ok=False)
     return session_dir
-
-
-def _default_value(path):
-    return str(path) if path.exists() else None
 
 
 def _format_elapsed(seconds):
@@ -80,10 +102,12 @@ def _image_to_data_uri(path, max_side=900):
 
 
 def _scene_mask_paths(scene_dir):
-    scene_dir = Path(scene_dir)
+    if not scene_dir:
+        return []
+    scene_dir = _project_path(scene_dir)
     masks = []
     idx = 0
-    while (scene_dir / f"{idx}.png").exists():
+    while (scene_dir / f"{idx}.png").is_file():
         masks.append(scene_dir / f"{idx}.png")
         idx += 1
     return masks
@@ -93,32 +117,27 @@ def _single_mask_choices(scene_dir):
     return [path.name for path in _scene_mask_paths(scene_dir)]
 
 
-def _default_mask_choice(scene_dir=DEFAULT_SCENE_DIR):
-    choices = _single_mask_choices(scene_dir)
-    default_name = DEFAULT_MASK_PATH.name
-    if default_name in choices:
-        return default_name
-    return choices[0] if choices else None
-
-
 def _resolve_mask_choice(scene_dir, mask_choice):
-    if not mask_choice:
+    if not scene_dir or not mask_choice or not re.fullmatch(r"[0-9]+\.png", mask_choice):
         return None
-    path = Path(mask_choice)
-    if path.is_absolute():
-        return str(path) if path.exists() else None
-    path = Path(scene_dir) / str(mask_choice)
-    return str(path) if path.exists() else None
+    path = _project_path(scene_dir) / mask_choice
+    return str(path) if path.is_file() else None
+
+
+def _scene_image(scene_dir):
+    if scene_dir:
+        image_path = _project_path(scene_dir) / "image.png"
+        if image_path.is_file():
+            return str(image_path)
+    return None
 
 
 def update_single_directory(scene_dir):
-    scene_dir = Path(scene_dir)
     choices = _single_mask_choices(scene_dir)
-    value = _default_mask_choice(scene_dir)
-    image_path = scene_dir / "image.png"
+    value = choices[0] if choices else None
     mask_path = _resolve_mask_choice(scene_dir, value)
     return (
-        str(image_path) if image_path.exists() else None,
+        _scene_image(scene_dir),
         gr.update(choices=choices, value=value),
         mask_path,
     )
@@ -129,10 +148,10 @@ def update_single_mask_preview(scene_dir, mask_choice):
 
 
 def _scene_summary(scene_dir):
-    scene_dir = Path(scene_dir)
+    scene_dir = _project_path(scene_dir)
     image_path = scene_dir / "image.png"
     masks = _scene_mask_paths(scene_dir)
-    if not scene_dir.exists():
+    if not scene_dir.is_dir():
         return """
         <div class="mv-scene-summary">
           <div class="mv-summary-title">Scene path not found</div>
@@ -152,9 +171,15 @@ def _scene_summary(scene_dir):
 
 
 def _scene_preview_html(scene_dir):
-    scene_dir = Path(scene_dir)
-    image_path = scene_dir / "image.png"
-    if not image_path.exists():
+    if not scene_dir:
+        return """
+        <div class="mv-scene-summary">
+          Enter a folder containing image.png and one mask per object, named 0.png, 1.png, and so on.
+        </div>
+        """
+    scene_dir = _project_path(scene_dir)
+    image_path = _scene_image(scene_dir)
+    if not image_path:
         return _scene_summary(scene_dir)
     return f"""
     <section class="mv-carousel-card">
@@ -167,14 +192,10 @@ def _scene_preview_html(scene_dir):
     """
 
 
-def _preview_file(path):
-    if path and Path(path).exists():
-        return path
-    return None
-
-
 def _latest_file(output_dir, suffix):
-    files = sorted(Path(output_dir).glob(f"*{suffix}"), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = sorted(
+        Path(output_dir).glob(f"*{suffix}"), key=lambda p: p.stat().st_mtime, reverse=True
+    )
     return files[0] if files else None
 
 
@@ -193,47 +214,26 @@ def _scene_object_updates(glb_paths):
     updates = []
     for path in glb_paths[:MAX_SCENE_OBJECT_PREVIEWS]:
         updates.append(gr.update(value=str(path), visible=True))
-    updates.extend(gr.update(value=None, visible=False) for _ in range(MAX_SCENE_OBJECT_PREVIEWS - len(updates)))
+    updates.extend(
+        gr.update(value=None, visible=False)
+        for _ in range(MAX_SCENE_OBJECT_PREVIEWS - len(updates))
+    )
     return updates
-
-
-def _voxel_occupancy_html(path=None):
-    if not path or not Path(path).exists():
-        return """
-        <div class="mv-voxel-empty">
-          <div>SS Voxel Occupancy</div>
-          <span>Waiting for sparse-structure decode.</span>
-        </div>
-        """
-    file_path = Path(path).resolve()
-    try:
-        iframe_doc = file_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return f"""
-        <div class="mv-voxel-empty">
-          <div>SS Voxel Occupancy</div>
-          <span>Failed to load saved HTML: {html.escape(str(exc))}</span>
-        </div>
-        """
-    srcdoc = html.escape(iframe_doc, quote=True)
-    return f"""
-    <section class="mv-voxel-card">
-      <div class="mv-voxel-head">
-        <span>SS Voxel Occupancy</span>
-        <span>{html.escape(file_path.name)}</span>
-      </div>
-      <iframe srcdoc="{srcdoc}" loading="lazy"></iframe>
-    </section>
-    """
 
 
 def _add_accel_flags(cmd, enable_ss, enable_slat, enable_mesh):
     if enable_ss:
         cmd.append("--enable_ss_faster")
+    else:
+        cmd.append("--disable_ss_faster")
     if enable_slat:
         cmd.append("--enable_slat_token")
+    else:
+        cmd.append("--disable_slat_token")
     if enable_mesh:
         cmd.append("--enable_mesh_aggregation")
+    else:
+        cmd.append("--disable_mesh_aggregation")
     return cmd
 
 
@@ -258,9 +258,7 @@ def _scene_progress_from_line(line, current_progress):
 
 def _run_command(cmd, session_dir, start_time, state_label):
     log_path = session_dir / "run.log"
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(ROOT)
-    env["TORCH_HOME"] = str(ROOT / "checkpoints" / "torch-cache")
+    env = _inference_env()
 
     log_lines = [
         f"Session: {session_dir}",
@@ -268,7 +266,9 @@ def _run_command(cmd, session_dir, start_time, state_label):
         " ".join(str(x) for x in cmd),
         "",
     ]
-    yield None, [], _status_html("Running", time.time() - start_time, state_label), "\n".join(log_lines), str(session_dir)
+    yield None, [], _status_html("Running", time.time() - start_time, state_label), "\n".join(
+        log_lines
+    ), str(session_dir)
 
     with subprocess.Popen(
         cmd,
@@ -285,10 +285,12 @@ def _run_command(cmd, session_dir, start_time, state_label):
                 log_file.write(line)
                 log_file.flush()
                 log_lines.append(line.rstrip())
-                yield None, [], _status_html("Running", time.time() - start_time, state_label), "\n".join(log_lines[-120:]), str(session_dir)
+                yield None, [], _status_html(
+                    "Running", time.time() - start_time, state_label
+                ), "\n".join(log_lines[-120:]), str(session_dir)
         return_code = proc.wait()
 
-    yield return_code, log_lines, log_path
+    return return_code, log_lines, log_path
 
 
 def _save_image(src_path, dst_path):
@@ -296,14 +298,13 @@ def _save_image(src_path, dst_path):
         image.convert("RGB").save(dst_path)
 
 
-def generate_single(image_file, scene_dir, mask_choice, seed, enable_ss, enable_slat, enable_mesh):
+def generate_single(image_file, mask_file, seed, enable_ss, enable_slat, enable_mesh):
     start_time = time.time()
     if image_file is None:
-        yield None, [], _status_html("Waiting", 0, "Please provide an image."), _voxel_occupancy_html(), "", None
+        yield None, [], _status_html("Waiting", 0, "Please provide an image."), "", None
         return
-    mask_file = _resolve_mask_choice(scene_dir, mask_choice)
     if mask_file is None:
-        yield None, [], _status_html("Waiting", 0, "Please provide a mask."), _voxel_occupancy_html(), "", None
+        yield None, [], _status_html("Waiting", 0, "Please provide a mask."), "", None
         return
 
     session_dir = _new_session_dir("single")
@@ -331,40 +332,52 @@ def generate_single(image_file, scene_dir, mask_choice, seed, enable_ss, enable_
     ]
     _add_accel_flags(cmd, enable_ss, enable_slat, enable_mesh)
 
-    runner = _run_command(cmd, session_dir, start_time, "Single-object generation")
-    for update in runner:
-        if isinstance(update[0], int):
-            return_code, log_lines, log_path = update
-            break
-        yield update[0], update[1], update[2], _voxel_occupancy_html(), update[3], update[4]
+    return_code, log_lines, log_path = yield from _run_command(
+        cmd, session_dir, start_time, "Single-object generation"
+    )
 
     glb_path = _latest_file(output_dir, ".glb")
     ply_path = _latest_file(output_dir, ".ply")
-    voxel_html = output_dir / "ss_voxel_occupancy.html"
-    downloads = [str(p) for p in (glb_path, ply_path, voxel_html, log_path) if p is not None and Path(p).exists()]
+    downloads = [
+        str(p) for p in (glb_path, ply_path, log_path) if p is not None and p.is_file()
+    ]
     if return_code != 0:
         log_lines.append(f"Process failed with exit code {return_code}.")
-        yield None, downloads, _status_html("Failed", time.time() - start_time, "Single-object generation failed"), _voxel_occupancy_html(voxel_html), "\n".join(log_lines[-160:]), str(session_dir)
+        yield None, downloads, _status_html(
+            "Failed", time.time() - start_time, "Single-object generation failed"
+        ), "\n".join(log_lines[-160:]), str(session_dir)
         return
     preview = glb_path or ply_path
-    yield str(preview) if preview else None, downloads, _status_html("Completed", time.time() - start_time, "Single object ready"), _voxel_occupancy_html(voxel_html), "\n".join(log_lines[-160:]), str(session_dir)
+    yield str(preview) if preview else None, downloads, _status_html(
+        "Completed", time.time() - start_time, "Single object ready"
+    ), "\n".join(log_lines[-160:]), str(session_dir)
 
 
-def generate_scene(scene_dir, seed, enable_ss, enable_slat, enable_mesh):
+def generate_scene(scene_dir, seed, enable_ss, enable_slat, enable_mesh, render_objects):
     start_time = time.time()
-    scene_dir = Path(scene_dir)
-    if not scene_dir.exists():
-        yield None, None, [], _status_html("Waiting", 0, "Scene directory does not exist.", 0), "", None, *_empty_scene_object_updates()
+    if not scene_dir or not _project_path(scene_dir).is_dir():
+        yield None, None, [], _status_html(
+            "Waiting", 0, "Scene directory does not exist.", 0
+        ), "", None, *_empty_scene_object_updates()
         return
-    if not (scene_dir / "image.png").exists():
-        yield None, None, [], _status_html("Waiting", 0, "Scene directory must contain image.png.", 0), "", None, *_empty_scene_object_updates()
+    scene_dir = _project_path(scene_dir)
+    if not (scene_dir / "image.png").is_file():
+        yield None, None, [], _status_html(
+            "Waiting", 0, "Scene directory must contain image.png.", 0
+        ), "", None, *_empty_scene_object_updates()
+        return
+    if not (scene_dir / "0.png").is_file():
+        yield None, None, [], _status_html(
+            "Waiting", 0, "Object masks must start with 0.png.", 0
+        ), "", None, *_empty_scene_object_updates()
         return
 
     session_dir = _new_session_dir("scene")
     output_dir = session_dir / "output"
     objects_dir = session_dir / "objects"
     output_dir.mkdir(parents=True, exist_ok=True)
-    objects_dir.mkdir(parents=True, exist_ok=True)
+    if render_objects:
+        objects_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = [
         sys.executable,
@@ -373,17 +386,15 @@ def generate_scene(scene_dir, seed, enable_ss, enable_slat, enable_mesh):
         str(scene_dir),
         "--output_dir",
         str(output_dir),
-        "--objects_dir",
-        str(objects_dir),
         "--seed",
         str(int(seed)),
     ]
+    if render_objects:
+        cmd.extend(["--objects_dir", str(objects_dir)])
     _add_accel_flags(cmd, enable_ss, enable_slat, enable_mesh)
 
     log_path = session_dir / "run.log"
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(ROOT)
-    env["TORCH_HOME"] = str(ROOT / "checkpoints" / "torch-cache")
+    env = _inference_env()
     log_lines = [
         f"Session: {session_dir}",
         "Command:",
@@ -392,7 +403,9 @@ def generate_scene(scene_dir, seed, enable_ss, enable_slat, enable_mesh):
     ]
     progress = 2
     detail = "Starting multi-object scene generation"
-    yield None, None, [], _status_html("Running", time.time() - start_time, detail, progress), "\n".join(log_lines), str(session_dir), *_empty_scene_object_updates()
+    yield None, None, [], _status_html(
+        "Running", time.time() - start_time, detail, progress
+    ), "\n".join(log_lines), str(session_dir), *_empty_scene_object_updates()
 
     with subprocess.Popen(
         cmd,
@@ -412,26 +425,46 @@ def generate_scene(scene_dir, seed, enable_ss, enable_slat, enable_mesh):
                 progress, parsed_detail = _scene_progress_from_line(line, progress)
                 if parsed_detail:
                     detail = parsed_detail
-                object_glbs = _scene_object_glbs(objects_dir)
-                yield None, None, [], _status_html("Running", time.time() - start_time, detail, progress), "\n".join(log_lines[-140:]), str(session_dir), *_scene_object_updates(object_glbs)
+                object_glbs = _scene_object_glbs(objects_dir) if render_objects else []
+                yield None, None, [], _status_html(
+                    "Running", time.time() - start_time, detail, progress
+                ), "\n".join(log_lines[-140:]), str(session_dir), *_scene_object_updates(
+                    object_glbs
+                )
         return_code = proc.wait()
 
     ply_path = _latest_file(output_dir, ".ply")
     mp4_path = _latest_file(output_dir, ".mp4")
     gif_path = _latest_file(output_dir, ".gif")
-    object_glbs = _scene_object_glbs(objects_dir)
-    downloads = [str(p) for p in (ply_path, mp4_path, gif_path, log_path) if p is not None and Path(p).exists()]
+    object_glbs = _scene_object_glbs(objects_dir) if render_objects else []
+    downloads = [
+        str(p)
+        for p in (ply_path, mp4_path, gif_path, log_path)
+        if p is not None and Path(p).exists()
+    ]
     downloads.extend(str(p) for p in object_glbs if p.exists())
     if return_code != 0:
         log_lines.append(f"Process failed with exit code {return_code}.")
-        yield None, None, downloads, _status_html("Failed", time.time() - start_time, "Scene generation failed", progress), "\n".join(log_lines[-180:]), str(session_dir), *_scene_object_updates(object_glbs)
+        yield None, None, downloads, _status_html(
+            "Failed", time.time() - start_time, "Scene generation failed", progress
+        ), "\n".join(log_lines[-180:]), str(session_dir), *_scene_object_updates(object_glbs)
         return
 
     video_preview = str(mp4_path or gif_path) if (mp4_path or gif_path) else None
-    preview_detail = f"Scene video ready; {len(object_glbs)} object GLB file(s) saved"
+    preview_detail = (
+        f"Scene video ready; {len(object_glbs)} object GLB file(s) saved"
+        if render_objects
+        else "Scene video ready; per-object GLB rendering skipped"
+    )
     if video_preview is None:
-        preview_detail = f"Merged PLY and {len(object_glbs)} object GLB file(s) are available; no video file was produced"
-    yield None, video_preview, downloads, _status_html("Completed", time.time() - start_time, preview_detail, 100), "\n".join(log_lines[-180:]), str(session_dir), *_scene_object_updates(object_glbs)
+        preview_detail = (
+            f"Merged PLY and {len(object_glbs)} object GLB file(s) are available; no video file was produced"
+            if render_objects
+            else "Merged PLY is available; no video file was produced"
+        )
+    yield None, video_preview, downloads, _status_html(
+        "Completed", time.time() - start_time, preview_detail, 100
+    ), "\n".join(log_lines[-180:]), str(session_dir), *_scene_object_updates(object_glbs)
 
 
 CSS = """
@@ -612,55 +645,6 @@ body {
   max-height: 100%;
   object-fit: contain;
 }
-.mv-voxel-card {
-  margin-top: 12px;
-  overflow: hidden;
-  border: 1px solid var(--mvsam-line);
-  border-radius: 14px;
-  background: rgba(255,255,255,0.92);
-}
-.mv-voxel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px;
-  color: var(--mvsam-ink);
-  font-size: 14px;
-  font-weight: 850;
-  border-bottom: 1px solid var(--mvsam-line);
-}
-.mv-voxel-head a {
-  color: var(--mvsam-blue) !important;
-  font-size: 13px;
-  font-weight: 850;
-  text-decoration: none;
-}
-.mv-voxel-card iframe {
-  display: block;
-  width: 100%;
-  height: 260px;
-  border: 0;
-  background: #f7fafc;
-}
-.mv-voxel-empty {
-  margin-top: 12px;
-  padding: 18px;
-  border: 1px dashed var(--mvsam-line);
-  border-radius: 14px;
-  color: var(--mvsam-muted);
-  background: rgba(255,255,255,0.72);
-}
-.mv-voxel-empty div {
-  color: var(--mvsam-ink);
-  font-size: 14px;
-  font-weight: 850;
-}
-.mv-voxel-empty span {
-  display: block;
-  margin-top: 4px;
-  font-size: 13px;
-  font-weight: 650;
-}
 .compact-log textarea {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace !important;
   font-size: 12px !important;
@@ -669,12 +653,16 @@ body {
 """
 
 
-with gr.Blocks(title="Fast-SAM3D", css=CSS) as demo:
+default_masks = _single_mask_choices(DEFAULT_SCENE_DIR)
+default_mask = default_masks[0] if default_masks else None
+
+
+with gr.Blocks(title="Fast-SAM3Dv2", css=CSS) as demo:
     gr.HTML(
         """
         <div id="app-title">
-          <h1>Fast-SAM3D Reconstruction</h1>
-          <p>YAML-driven acceleration with optional SS, SLaT, and Mesh modules.</p>
+          <h1>Fast-SAM3Dv2</h1>
+          <p>Reconstruct a single object or a full scene from one image and object masks.</p>
         </div>
         """
     )
@@ -683,42 +671,89 @@ with gr.Blocks(title="Fast-SAM3D", css=CSS) as demo:
         with gr.Tab("Single Object"):
             with gr.Row():
                 with gr.Column(scale=1, min_width=360, elem_classes=["mvsam-panel"]):
-                    single_dir = gr.Textbox(label="Image / Mask Directory", value=str(DEFAULT_SCENE_DIR), lines=2)
-                    single_image = gr.Image(label="Image", type="filepath", value=_default_value(DEFAULT_IMAGE_PATH))
+                    single_dir = gr.Textbox(
+                        label="Image / Mask Directory (optional)",
+                        value=DEFAULT_SCENE_DIR,
+                        placeholder="Upload an image and mask below or enter a scene folder.",
+                        lines=2,
+                    )
+                    single_image = gr.Image(
+                        label="Image",
+                        type="filepath",
+                        value=_scene_image(DEFAULT_SCENE_DIR),
+                        interactive=True,
+                    )
                     single_mask = gr.Dropdown(
                         label="Mask PNG",
-                        choices=_single_mask_choices(DEFAULT_SCENE_DIR),
-                        value=_default_mask_choice(DEFAULT_SCENE_DIR),
+                        choices=default_masks,
+                        value=default_mask,
                         allow_custom_value=False,
                     )
-                    single_mask_preview = gr.Image(label="Mask Preview", type="filepath", value=_default_value(DEFAULT_MASK_PATH), interactive=False, height=180)
+                    single_mask_preview = gr.Image(
+                        label="Object Mask",
+                        type="filepath",
+                        image_mode=None,
+                        format="png",
+                        value=_resolve_mask_choice(DEFAULT_SCENE_DIR, default_mask),
+                        interactive=True,
+                        height=180,
+                    )
                     single_seed = gr.Number(value=42, precision=0, label="Seed")
                     single_ss = gr.Checkbox(value=True, label="Enable SS acceleration")
                     single_slat = gr.Checkbox(value=True, label="Enable SLaT acceleration")
                     single_mesh = gr.Checkbox(value=True, label="Enable Mesh acceleration")
-                    single_button = gr.Button("Generate Single Object", variant="primary", elem_id="run-button")
+                    single_button = gr.Button(
+                        "Generate Single Object", variant="primary", elem_id="run-button"
+                    )
 
                 with gr.Column(scale=2, min_width=620, elem_classes=["mvsam-panel"]):
                     single_status = gr.HTML(value=_status_html("Ready", None, "Single object"))
                     single_model = gr.Model3D(label="3D Preview", height=520)
-                    single_voxel = gr.HTML(value=_voxel_occupancy_html())
                     with gr.Row():
                         single_files = gr.Files(label="Downloads", height=100)
                         single_session = gr.Textbox(label="Session", lines=2, interactive=False)
-                    single_log = gr.Textbox(label="Log", lines=10, interactive=False, elem_classes=["compact-log"])
+                    single_log = gr.Textbox(
+                        label="Log", lines=10, interactive=False, elem_classes=["compact-log"]
+                    )
 
             single_button.click(
                 fn=generate_single,
-                inputs=[single_image, single_dir, single_mask, single_seed, single_ss, single_slat, single_mesh],
-                outputs=[single_model, single_files, single_status, single_voxel, single_log, single_session],
+                inputs=[
+                    single_image,
+                    single_mask_preview,
+                    single_seed,
+                    single_ss,
+                    single_slat,
+                    single_mesh,
+                ],
+                outputs=[
+                    single_model,
+                    single_files,
+                    single_status,
+                    single_log,
+                    single_session,
+                ],
             )
-            single_dir.change(fn=update_single_directory, inputs=single_dir, outputs=[single_image, single_mask, single_mask_preview])
-            single_mask.change(fn=update_single_mask_preview, inputs=[single_dir, single_mask], outputs=single_mask_preview)
+            single_dir.change(
+                fn=update_single_directory,
+                inputs=single_dir,
+                outputs=[single_image, single_mask, single_mask_preview],
+            )
+            single_mask.change(
+                fn=update_single_mask_preview,
+                inputs=[single_dir, single_mask],
+                outputs=single_mask_preview,
+            )
 
         with gr.Tab("Multi-Object Scene"):
             with gr.Row():
                 with gr.Column(scale=1, min_width=380, elem_classes=["mvsam-panel"]):
-                    scene_dir = gr.Textbox(label="Scene Directory", value=str(DEFAULT_SCENE_DIR), lines=2)
+                    scene_dir = gr.Textbox(
+                        label="Scene Directory",
+                        value=DEFAULT_SCENE_DIR,
+                        lines=2,
+                        placeholder="Path on the server, relative to the project or absolute",
+                    )
                     scene_preview = gr.HTML(value=_scene_preview_html(DEFAULT_SCENE_DIR))
                     scene_masks = gr.Gallery(
                         label="Object Masks",
@@ -730,7 +765,12 @@ with gr.Blocks(title="Fast-SAM3D", css=CSS) as demo:
                     scene_ss = gr.Checkbox(value=True, label="Enable SS acceleration")
                     scene_slat = gr.Checkbox(value=True, label="Enable SLaT acceleration")
                     scene_mesh = gr.Checkbox(value=True, label="Enable Mesh acceleration")
-                    scene_button = gr.Button("Generate Full Scene", variant="primary", elem_id="scene-run-button")
+                    scene_render_objects = gr.Checkbox(
+                        value=False, label="Render each object as it finishes"
+                    )
+                    scene_button = gr.Button(
+                        "Generate Full Scene", variant="primary", elem_id="scene-run-button"
+                    )
 
                 with gr.Column(scale=2, min_width=620, elem_classes=["mvsam-panel"]):
                     scene_status = gr.HTML(value=_status_html("Ready", None, "Multi-object scene"))
@@ -739,7 +779,9 @@ with gr.Blocks(title="Fast-SAM3D", css=CSS) as demo:
                     with gr.Row():
                         scene_files = gr.Files(label="Downloads", height=100)
                         scene_session = gr.Textbox(label="Session", lines=2, interactive=False)
-                    scene_log = gr.Textbox(label="Log", lines=10, interactive=False, elem_classes=["compact-log"])
+                    scene_log = gr.Textbox(
+                        label="Log", lines=10, interactive=False, elem_classes=["compact-log"]
+                    )
 
             with gr.Row(elem_classes=["mv-object-grid"]):
                 scene_object_models = []
@@ -754,22 +796,41 @@ with gr.Blocks(title="Fast-SAM3D", css=CSS) as demo:
                     )
 
             def update_scene_inputs(path):
-                path = Path(path)
                 return _scene_preview_html(path), [str(p) for p in _scene_mask_paths(path)]
 
-            scene_dir.change(fn=update_scene_inputs, inputs=scene_dir, outputs=[scene_preview, scene_masks])
+            scene_dir.change(
+                fn=update_scene_inputs, inputs=scene_dir, outputs=[scene_preview, scene_masks]
+            )
             scene_button.click(
                 fn=generate_scene,
-                inputs=[scene_dir, scene_seed, scene_ss, scene_slat, scene_mesh],
-                outputs=[scene_model, scene_video, scene_files, scene_status, scene_log, scene_session, *scene_object_models],
+                inputs=[
+                    scene_dir,
+                    scene_seed,
+                    scene_ss,
+                    scene_slat,
+                    scene_mesh,
+                    scene_render_objects,
+                ],
+                outputs=[
+                    scene_model,
+                    scene_video,
+                    scene_files,
+                    scene_status,
+                    scene_log,
+                    scene_session,
+                    *scene_object_models,
+                ],
             )
 
 
 if __name__ == "__main__":
+    allowed_paths = [str(OUTPUT_ROOT)]
+    if EXAMPLES_ROOT.is_dir():
+        allowed_paths.append(str(EXAMPLES_ROOT))
     demo.queue(default_concurrency_limit=1).launch(
-        server_name="0.0.0.0",
-        server_port=7861,
-        share=True,
+        server_name=os.getenv("GRADIO_SERVER_NAME", "127.0.0.1"),
+        server_port=int(os.getenv("GRADIO_SERVER_PORT", "7864")),
+        share=False,
         show_error=True,
-        allowed_paths=[str(OUTPUT_ROOT)],
+        allowed_paths=allowed_paths,
     )

@@ -329,7 +329,7 @@ def plot_tdfy_scene(
                 _add_camera_trace(
                     fig, struct, trace_name, subplot_idx, ncols, camera_scale
                 )
-            elif isinstance(struct, CamTrace):
+            elif callable(getattr(struct, "_add_camera_trace", None)):
                 struct._add_camera_trace(
                     fig=fig,
                     trace_name=trace_name,

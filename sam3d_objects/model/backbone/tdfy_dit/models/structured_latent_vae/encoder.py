@@ -87,7 +87,7 @@ class SLatEncoderTdfyWrapper(SLatEncoder):
                 f"Loading pretrained slat decoder gs from {pretrained_ckpt_path}"
             )
             file_type = os.path.splitext(pretrained_ckpt_path)[1]
-            if file_type == '.safetensors':    
+            if file_type == '.safetensors':
                 self.load_state_dict(load_file(pretrained_ckpt_path))
             else:
                 self.load_state_dict(torch.load(pretrained_ckpt_path, weights_only=True))

@@ -2,7 +2,9 @@
 import torch
 from typing import Optional, Dict, Any
 import warnings
-from torchvision.transforms import Normalize
+import os
+from pathlib import Path
+from sam3d_objects.pipeline.runtime import cached_dino_features, _feature_cache
 import torch.nn.functional as F
 from loguru import logger
 
@@ -11,8 +13,7 @@ class Dino(torch.nn.Module):
     def __init__(
         self,
         input_size: int = 224,
-        repo_or_dir: str = "/data3/wmq/Fast-sam3d-objects/checkpoints/torch-cache/hub/facebookresearch_dinov2_main",
-        # repo_or_dir: str = "facebookresearch/dinov2",
+        repo_or_dir: Optional[str] = None,
         dino_model: str = "dinov2_vitb14",
         source: str = "local",
         backbone_kwargs: Optional[Dict[str, Any]] = None,
@@ -26,14 +27,27 @@ class Dino(torch.nn.Module):
         if backbone_kwargs is None:
             backbone_kwargs = {}
 
+        if repo_or_dir is None:
+            if source == "local":
+                repo_or_dir = os.getenv(
+                    "FASTSAM3D_DINO_REPO",
+                    str(Path(torch.hub.get_dir()) / "facebookresearch_dinov2_main"),
+                )
+                if not (Path(repo_or_dir) / "hubconf.py").is_file():
+                    raise FileNotFoundError(
+                        f"DINOv2 source not found at {repo_or_dir}. Set FASTSAM3D_DINO_REPO to the DINOv2 checkout."
+                    )
+            else:
+                repo_or_dir = "facebookresearch/dinov2"
+        self.backbone_spec = (repo_or_dir, dino_model, source, repr(backbone_kwargs), prune_network)
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            
+
             logger.info(f"Loading DINO model: {dino_model} from {repo_or_dir} (source: {source})")
             if backbone_kwargs:
                 logger.info(f"DINO backbone kwargs: {backbone_kwargs}")
-            
-          
+
             self.backbone = torch.hub.load(
                 repo_or_dir=repo_or_dir,
                 model=dino_model,
@@ -43,10 +57,11 @@ class Dino(torch.nn.Module):
             )
 
             # Log model properties after loading
-            logger.info(f"Loaded DINO model - type: {type(self.backbone)}, "
-                        f"embed_dim: {self.backbone.embed_dim}, "
-                        f"patch_size: {getattr(self.backbone.patch_embed, 'patch_size', 'N/A')}")
-
+            logger.info(
+                f"Loaded DINO model - type: {type(self.backbone)}, "
+                f"embed_dim: {self.backbone.embed_dim}, "
+                f"patch_size: {getattr(self.backbone.patch_embed, 'patch_size', 'N/A')}"
+            )
 
         self.resize_input_size = (input_size, input_size)
         self.embed_dim = self.backbone.embed_dim
@@ -54,8 +69,12 @@ class Dino(torch.nn.Module):
         self.input_channels = 3
         self.normalize_images = normalize_images
         self.prenorm_features = prenorm_features
-        self.register_buffer('mean', torch.as_tensor([[0.485, 0.456, 0.406]]).view(-1, 1, 1), persistent=False)
-        self.register_buffer('std', torch.as_tensor([[0.229, 0.224, 0.225]]).view(-1, 1, 1), persistent=False)
+        self.register_buffer(
+            "mean", torch.as_tensor([[0.485, 0.456, 0.406]]).view(-1, 1, 1), persistent=False
+        )
+        self.register_buffer(
+            "std", torch.as_tensor([[0.229, 0.224, 0.225]]).view(-1, 1, 1), persistent=False
+        )
 
         # freeze
         if freeze_backbone:
@@ -85,9 +104,7 @@ class Dino(torch.nn.Module):
 
         return _resized_images
 
-    def _forward_intermediate_layers(
-        self, input_img, intermediate_layers, cls_token=True
-    ):
+    def _forward_intermediate_layers(self, input_img, intermediate_layers, cls_token=True):
         return self.backbone.get_intermediate_layers(
             input_img,
             intermediate_layers,
@@ -96,6 +113,9 @@ class Dino(torch.nn.Module):
 
     def _forward_last_layer(self, input_img):
         output = self.backbone.forward_features(input_img)
+        return self._readout(output)
+
+    def _readout(self, output):
         if self.prenorm_features:
             features = output["x_prenorm"]
             tokens = F.layer_norm(features, features.shape[-1:])
@@ -109,7 +129,11 @@ class Dino(torch.nn.Module):
             )
         return tokens
 
-    def forward(self, x, **kwargs):
+    def forward(self, x, *, input_name=None, **kwargs):
+        cache = _feature_cache.get()
+        if cache is not None and input_name and not self.training and not torch.is_grad_enabled():
+            output = cached_dino_features(self, x, cache, input_name)
+            return self._readout(output).to(x.dtype)
         _resized_images = self._preprocess_input(x)
         tokens = self._forward_last_layer(_resized_images)
         return tokens.to(x.dtype)

@@ -272,11 +272,12 @@ def crop_around_mask_with_padding(
         assert mask.shape[0] == 1, "cannot take mask with channel dimension not 1"
         mask = mask[0]
         cast_mask = True
-    loaded_image = concat_rgba(loaded_image, mask)
-
     bbox = compute_mask_bbox(mask, box_size_factor)
-    loaded_image = torchvision.transforms.functional.crop(
-        loaded_image, bbox[1], bbox[0], bbox[3] - bbox[1], bbox[2] - bbox[0]
+    crop = (bbox[1], bbox[0], bbox[3] - bbox[1], bbox[2] - bbox[0])
+    # Crop before concatenation to avoid copying a full-resolution 4-channel image.
+    loaded_image = concat_rgba(
+        torchvision.transforms.functional.crop(loaded_image, *crop),
+        torchvision.transforms.functional.crop(mask[None], *crop)[0],
     )
 
     # Crop pointmap if provided
@@ -436,26 +437,26 @@ def resize_all_to_same_size(
 ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """
     Resize RGB image, mask, and pointmap to the same size.
-    
+
     This is crucial when pointmaps have different resolution than RGB images,
     which must be done BEFORE any cropping operations.
-    
+
     Args:
         rgb_image: RGB image tensor of shape (C, H, W)
         mask: Mask tensor of shape (H, W) or (1, H, W)
         pointmap: Optional pointmap tensor of shape (C_p, H_p, W_p)
         target_size: Target size as (H, W). If None, uses RGB image size.
-        
+
     Returns:
         Tuple of (resized_rgb, resized_mask, resized_pointmap)
     """
-    squeeze_mask = (mask.dim() == 2) 
+    squeeze_mask = (mask.dim() == 2)
     if squeeze_mask:
         mask = mask.unsqueeze(0)
-    
+
     if target_size is None:
         target_size = (rgb_image.shape[1], rgb_image.shape[2])  # (H, W)
-    
+
     rgb_needs_resize = (rgb_image.shape[1], rgb_image.shape[2]) != target_size
     if rgb_needs_resize:
         rgb_image = torchvision.transforms.functional.resize(
@@ -464,7 +465,7 @@ def resize_all_to_same_size(
         mask = torchvision.transforms.functional.resize(
             mask, target_size, interpolation=torchvision.transforms.InterpolationMode.NEAREST
         )
-    
+
     if pointmap is not None:
         pointmap_size = (pointmap.shape[1], pointmap.shape[2])
         if pointmap_size != target_size:
@@ -475,23 +476,23 @@ def resize_all_to_same_size(
             pointmap_resized = torchvision.transforms.functional.resize(
                 pointmap_clean, target_size, interpolation=torchvision.transforms.InterpolationMode.BILINEAR
             )
-            
+
             # Resize the nan mask to identify which regions should remain invalid
             nan_mask_resized = torchvision.transforms.functional.resize(
-                nan_mask.unsqueeze(0).float(), target_size, 
+                nan_mask.unsqueeze(0).float(), target_size,
                 interpolation=torchvision.transforms.InterpolationMode.NEAREST
             ).squeeze(0) > 0.5
-            
+
             # Restore NaN values in regions that were originally invalid
             pointmap = torch.where(
                 nan_mask_resized.unsqueeze(0).expand_as(pointmap_resized),
                 torch.full_like(pointmap_resized, float('nan')),
                 pointmap_resized
             )
-    
+
     if squeeze_mask:
         mask = mask.squeeze(0)
-    
+
     if pointmap is not None:
         return rgb_image, mask, pointmap
     return rgb_image, mask
@@ -509,11 +510,10 @@ class SSIPointmapNormalizer:
             assert scale.shape == (3,) and shift.shape == (3,), "scale and shift must be in (3,) format"
             normalized_pointmap = _apply_metric_to_ssi(pointmap, scale, shift)
         return SSINormalizedPointmap(normalized_pointmap, scale, shift)
-    
+
     def denormalize(self, pointmap: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
         pointmap = _apply_metric_to_ssi(pointmap, scale, shift, apply_inverse=True)
         return pointmap
-
 
 
 class ObjectCentricSSI(SSIPointmapNormalizer):
@@ -536,7 +536,7 @@ class ObjectCentricSSI(SSIPointmapNormalizer):
     def _compute_scale_and_shift(self, pointmap: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         pointmap_size = (pointmap.shape[1], pointmap.shape[2])
 
-        
+
         mask_resized = torchvision.transforms.functional.resize(
             mask, pointmap_size,
             interpolation=torchvision.transforms.InterpolationMode.NEAREST
@@ -547,7 +547,7 @@ class ObjectCentricSSI(SSIPointmapNormalizer):
         mask_bool = mask_resized.reshape(-1) > 0.5
         mask_points = pointmap_flat[:, mask_bool]
 
-        if mask_points.isfinite().max() == 0:
+        if not mask_points.numel() or not mask_points.isfinite().any():
             if self.raise_on_no_valid_points:
                 raise ValueError(f"No valid points found in mask")
             logger.warning(f"No valid points found in mask; setting scale to {self.scale_factor} and shift to 0")
@@ -582,7 +582,7 @@ class ObjectCentricSSI(SSIPointmapNormalizer):
         scale = scale.expand_as(shift) # per-dim scaling
         scale = scale * self.scale_factor
         return scale, shift
-    
+
     def normalize(self, pointmap: torch.Tensor, mask: torch.Tensor,
         scale: Optional[torch.Tensor] = None, shift: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -594,7 +594,10 @@ class ObjectCentricSSI(SSIPointmapNormalizer):
         assert pointmap.shape[0] == 3, "pointmap must be in (3, H, W) format"
         pointmap_size = (pointmap.shape[1], pointmap.shape[2])
 
-        _scale, _shift = self._compute_scale_and_shift(pointmap, mask)
+        if self.allow_scale_and_shift_override and scale is not None and shift is not None:
+            _scale, _shift = scale, shift
+        else:
+            _scale, _shift = self._compute_scale_and_shift(pointmap, mask)
         if scale is not None and self.allow_scale_and_shift_override:
             _scale = scale
         if shift is not None and self.allow_scale_and_shift_override:
@@ -603,7 +606,7 @@ class ObjectCentricSSI(SSIPointmapNormalizer):
 
         # Apply normalization
         pointmap_normalized = _apply_metric_to_ssi(pointmap, return_scale, return_shift)
-        
+
         if self.clip_beyond_scale is not None and self.clip_beyond_scale > 0:
             new_norm = pointmap_normalized.norm(dim=0)
             pointmap_normalized = torch.where(
@@ -618,7 +621,7 @@ class ObjectCentricSSI(SSIPointmapNormalizer):
 class ObjectApparentSizeSSI(SSIPointmapNormalizer):
     def __init__(self,
             clip_beyond_scale: Optional[float] = None,
-            use_scene_scale: bool = True, 
+            use_scene_scale: bool = True,
             scale_factor: float = 1.0, # e^(1.337); empirical mean of R3+Artist train
         ):
         self.clip_beyond_scale = clip_beyond_scale
@@ -662,14 +665,14 @@ class ObjectApparentSizeSSI(SSIPointmapNormalizer):
         # Apply normalization and clip
         pointmap_normalized = _apply_metric_to_ssi(pointmap, scale, shift)
         # logger.info(f"{pointmap_normalized.shape=}")
-        
+
         if self.clip_beyond_scale is not None and self.clip_beyond_scale > 0:
             pointmap_normalized = torch.where(
                 pointmap_normalized[-1, ...] > self.clip_beyond_scale,
                 torch.full_like(pointmap_normalized, float('nan')),
                 pointmap_normalized
             )
-        
+
         # return pointmap_normalized, scale, shift
         return SSINormalizedPointmap(pointmap_normalized, scale, shift)
 
@@ -700,17 +703,17 @@ class NormalizedDisparitySpaceSSI(SSIPointmapNormalizer):
         # pointmap_normalized = pointmap.clone().detach()
         pointmap_normalized = _apply_metric_to_ssi(disparity_space_pointmap, scale, shift)
         # logger.info(f"{pointmap_normalized.shape=}")
-        
+
         if self.clip_beyond_scale is not None and self.clip_beyond_scale > 0:
             pointmap_normalized = torch.where(
                 pointmap_normalized[2, ...].abs() > self.clip_beyond_scale,
                 torch.full_like(pointmap_normalized, float('nan')),
                 pointmap_normalized
             )
-        
+
         # return pointmap_normalized, scale, shift
         return SSINormalizedPointmap(pointmap_normalized, scale, shift)
-    
+
     def denormalize(self, pointmap: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
         pointmap = _apply_metric_to_ssi(pointmap, scale, shift, apply_inverse=True)
         pointmap = self.point_remapper.inverse(pointmap.permute(1, 2, 0)).permute(2, 0, 1)
@@ -741,15 +744,15 @@ class NormalizedDisparitySpaceSSI(SSIPointmapNormalizer):
 def normalize_pointmap_ssi(pointmap: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Normalize pointmap using Scale-Shift Invariant (SSI) normalization.
-    
+
     Args:
         pointmap: Pointmap tensor of shape (H, W, 3) or (3, H, W)
-        
+
     Returns:
         Tuple of (normalized_pointmap, scale, shift)
     """
     from sam3d_objects.data.dataset.tdfy.pose_target import ScaleShiftInvariant
-    
+
     # Convert to (H, W, 3) if needed for get_scale_and_shift
     if pointmap.shape[0] == 3:
         pointmap_hw3 = pointmap.permute(1, 2, 0)
@@ -757,25 +760,25 @@ def normalize_pointmap_ssi(pointmap: torch.Tensor) -> tuple[torch.Tensor, torch.
     else:
         pointmap_hw3 = pointmap
         original_format = 'hwc'
-    
+
     # Get scale and shift using existing method
     scale, shift = ScaleShiftInvariant.get_scale_and_shift(pointmap_hw3)
-    
+
     pointmap_normalized = _apply_metric_to_ssi(pointmap, scale, shift)
     return pointmap_normalized, scale, shift
 
 def _apply_metric_to_ssi(pointmap: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, apply_inverse: bool = False) -> torch.Tensor:
     """
     Normalize pointmap using Scale-Shift Invariant (SSI) normalization.
-    
+
     Args:
         pointmap: Pointmap tensor of shape (H, W, 3) or (3, H, W)
-        
+
     Returns:
         Tuple of (normalized_pointmap, scale, shift)
     """
     from sam3d_objects.data.dataset.tdfy.pose_target import ScaleShiftInvariant
-    
+
     # Convert to (H, W, 3) if needed for get_scale_and_shift
     if pointmap.shape[0] == 3:
         pointmap_hw3 = pointmap.permute(1, 2, 0)
@@ -783,7 +786,7 @@ def _apply_metric_to_ssi(pointmap: torch.Tensor, scale: torch.Tensor, shift: tor
     else:
         pointmap_hw3 = pointmap
         original_format = 'hwc'
-    
+
     # Apply normalization
     ssi_to_metric = ScaleShiftInvariant.ssi_to_metric(scale, shift)
     metric_to_ssi = ssi_to_metric.inverse()
@@ -794,13 +797,13 @@ def _apply_metric_to_ssi(pointmap: torch.Tensor, scale: torch.Tensor, shift: tor
 
     pointmap_flat = pointmap_hw3.reshape(-1, 3)
     pointmap_normalized = transform_to_apply.transform_points(pointmap_flat)
-    
+
     # Reshape back to original format
     if original_format == 'chw':
         pointmap_normalized = pointmap_normalized.reshape(pointmap.shape[1], pointmap.shape[2], 3).permute(2, 0, 1)
     else:
         pointmap_normalized = pointmap_normalized.reshape(pointmap_hw3.shape)
-    
+
     return pointmap_normalized
 
 
@@ -822,7 +825,7 @@ def perturb_mask_translation(
 
     mask = mask.squeeze(0)
     mask = torch.roll(mask, shifts=(dy, dx), dims=(0, 1))
-    
+
     # Zero out wrapped regions
     if dy > 0:
         mask[:dy, :] = 0
@@ -832,7 +835,7 @@ def perturb_mask_translation(
         mask[:, :dx] = 0
     elif dx < 0:
         mask[:, dx:] = 0
-    
+
     mask = mask.unsqueeze(0)
     return image, mask
 
@@ -868,7 +871,7 @@ def perturb_mask_boundary(
 
     # Sample operation.
     op = random.choices(["erode", "dilate", "none"], weights=[p_erode, p_dilate, p_none], k=1)[0]
-    
+
     if op == "none":
         pass
     else:
@@ -913,7 +916,7 @@ def resolution_blur(
 
     # Downsample
     image = TF.resize(image, size=[new_H, new_W], interpolation=interpolation_down)
-    
+
     # Upsample back to original size
     image = TF.resize(image, size=[H, W], interpolation=interpolation_up)
 
@@ -941,13 +944,13 @@ def gaussian_blur(
 
     # Step 1: Pad the image
     image = F.pad(image.unsqueeze(0), (pad, pad, pad, pad), mode='replicate')
-    
+
     # Step 2: Apply gaussian blur
     image = TF.gaussian_blur(image, kernel_size=[kernel_size, kernel_size], sigma=sigma)
-    
+
     # Step 3: Unpad to get back to original size
     image = image[:, :, pad:-pad, pad:-pad]
-    
+
     return image.squeeze(0), mask
 
 
@@ -960,22 +963,22 @@ def apply_blur_augmentation(
     resolution_kwargs: dict = None,
 ):
     """Apply blur augmentation with configurable parameters"""
-    
+
     # Handle None defaults BEFORE unpacking
     if gaussian_kwargs is None:
         gaussian_kwargs = {}
     if resolution_kwargs is None:
         resolution_kwargs = {}
-    
+
     p_none = 1.0 - p_gaussian - p_resolution
     assert 0 <= p_none <= 1, "Probabilities must sum to 1 and be valid."
-    
+
     operation = random.choices(
-        ["gaussian", "resolution", "none"], 
-        weights=[p_gaussian, p_resolution, p_none], 
+        ["gaussian", "resolution", "none"],
+        weights=[p_gaussian, p_resolution, p_none],
         k=1
     )[0]
-    
+
     if operation == "gaussian":
         return gaussian_blur(image, mask, **gaussian_kwargs)
     elif operation == "resolution":

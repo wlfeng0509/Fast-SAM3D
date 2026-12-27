@@ -42,7 +42,7 @@ def is_near_image_border(mask, border_thickness=10):
     border_mask[-border_thickness:, :] = True
     border_mask[:, :border_thickness] = True
     border_mask[:, -border_thickness:] = True
-    return np.any(mask & border_mask)    
+    return np.any(mask & border_mask)
 
 def is_occluded_by_others(mask, point_map, dilation_iter=2, z_thresh=0.05, filter_size=3):
     """
@@ -191,7 +191,7 @@ def run_alignment(
 
     if target_object_points.shape[0] == 0:
         flag_notgt = True
-        return None, None, None, None, None, None, None, flag_notgt    
+        return None, None, None, None, None, None, None, flag_notgt
 
     source_points, target_points = mesh.verts_packed(), target_object_points
     # align to moge object points.
@@ -282,8 +282,8 @@ def export_transformed_mesh_glb(
 
     mesh_obj.vertices = verts.cpu().numpy()
     output_path = os.path.join(output_path, "result.glb")
-    # import pdb
-    # pdb.set_trace()
+
+
     mesh_obj.export(output_path)
     return
 

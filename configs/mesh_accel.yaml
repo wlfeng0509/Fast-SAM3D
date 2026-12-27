@@ -1,0 +1,4 @@
+enabled: false
+
+spectral_threshold_low: 0.5
+spectral_threshold_high: 0.7

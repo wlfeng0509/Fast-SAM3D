@@ -514,7 +514,6 @@ def bake_texture(
             ) + torch.nn.functional.l1_loss(texture[:, :, :-1, :], texture[:, :, 1:, :])
 
 
-
         def render_pt3d_texture(texture, uv, uv_dr=None):
             import torch.nn.functional as F
             texture_perm = texture.permute(0, 3, 1, 2)
@@ -522,7 +521,7 @@ def bake_texture(
             if grid.dim() == 3:
                 grid = grid.unsqueeze(0)  # (1, H, W, 2)
             elif grid.dim() == 4 and grid.shape[0] == 1:
-                pass  
+                pass
             elif grid.dim() == 4 and grid.shape[1] == 1:
                 grid = grid.squeeze(1)  # remove extra batch dimension if necessary
             else:
@@ -532,10 +531,10 @@ def bake_texture(
             )
             render = render.permute(0, 2, 3, 1)[0]  # (H_out, W_out, 3)
             return render
-        
-        
+
+
         total_steps = 2500
-        
+
         with tqdm(
             total=total_steps,
             disable=not verbose,
@@ -550,14 +549,14 @@ def bake_texture(
                     observations[selected],
                     masks[selected],
                 )
-                
+
                 if rendering_engine == "nvdiffrast":
                     import nvdiffrast.torch as dr
                     render = dr.texture(texture, uv, uv_dr)[0]
 
                 if rendering_engine == "pytorch3d":
                     render = render_pt3d_texture(texture, uv)
-                    
+
                 loss = torch.nn.functional.l1_loss(render[mask], observation[mask])
                 if lambda_tv > 0:
                     loss += lambda_tv * tv_loss(texture)

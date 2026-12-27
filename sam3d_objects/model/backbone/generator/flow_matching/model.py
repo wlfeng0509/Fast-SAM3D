@@ -1,11 +1,20 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 from typing import Callable, Sequence, Union
 import torch
-import numpy as np
 from functools import partial
 import optree
 import math
 
+from sam3d_objects.acceleration.taylor_slat import (
+    derivative_approximation,
+    taylor_cal_type,
+    taylor_cache_init,
+    taylor_formula,
+    taylor_init,
+)
+from sam3d_objects.acceleration.tokens.leader import TokenLeader
+from sam3d_objects.acceleration.tokens.config import parse_token_args
+from sam3d_objects.acceleration.tokens.selection import AdvancedStabilityTracker
 from sam3d_objects.model.backbone.generator.base import Base
 from sam3d_objects.data.utils import right_broadcasting
 from sam3d_objects.data.utils import tree_tensor_map, tree_reduce_unique
@@ -42,8 +51,8 @@ class FlowMatching(Base):
     SOLVER_METHODS = {
         "euler": Euler,
         "euler_faster_slat": Euler_faster_slat,
-        "euler_easy_slat":Euler_easy_slat,
-        "euler_easy_ss":Euler_easy_ss,
+        "euler_easy_slat": Euler_easy_slat,
+        "euler_easy_ss": Euler_easy_ss,
         "midpoint": Midpoint,
         "rk4": RungeKutta4,
         "sde": SDE,
@@ -52,7 +61,7 @@ class FlowMatching(Base):
     def __init__(
         self,
         reverse_fn: Callable,
-        sigma_min: float = 0.0,  # 0. = rectifier flow
+        sigma_min: float = 0.0,
         inference_steps: int = 100,
         time_scale: float = 1000.0,  # scale [0,1]-time before passing to `reverse_fn`
         training_time_sampler_fn: Callable = partial(
@@ -70,7 +79,7 @@ class FlowMatching(Base):
     ):
         super().__init__(**kwargs)
 
-        self.reverse_fn = reverse_fn # this is the denoising network
+        self.reverse_fn = reverse_fn
         self.sigma_min = sigma_min
         self.inference_steps = inference_steps
         self.time_scale = time_scale
@@ -79,16 +88,14 @@ class FlowMatching(Base):
         self.rescale_t = rescale_t
         self.loss_fn = loss_fn
         self.loss_weights = loss_weights
-        self._solver_method, self._solver = self._get_solver(
-            solver_method, solver_kwargs
-        )
+        self._solver_method, self._solver = self._get_solver(solver_method, solver_kwargs)
 
     def _get_solver(self, solver_method, solver_kwargs):
         if solver_method in FlowMatching.SOLVER_METHODS:
             solver = FlowMatching.SOLVER_METHODS[solver_method](**solver_kwargs)
         elif isinstance(solver_method, ODESolver):
-            solver_method = f"custom[{solver_method.__class__.__name__}]"
             solver = solver_method
+            solver_method = f"custom[{solver.__class__.__name__}]"
         else:
             raise ValueError(
                 f"Invalid solver `{solver_method}`, should be in {set(self.SOLVER_METHODS.keys())} or an ODESolver instance"
@@ -98,7 +105,6 @@ class FlowMatching(Base):
     def _generate_noise_tensor(self, x_shape, x_device):
         return torch.randn(
             x_shape,
-            # generator=self.random_generator,
             device=x_device,
         )
 
@@ -194,7 +200,7 @@ class FlowMatching(Base):
         return total_loss, detail_losses
 
     def _prepare_t(self, steps=None):
-        
+
         steps = self.inference_steps if steps is None else steps
         t_seq = torch.linspace(0, 1, steps + 1)
 
@@ -215,17 +221,15 @@ class FlowMatching(Base):
     ):
         x_0 = self._generate_noise(x_shape, x_device)
         t_seq = self._prepare_t().to(x_device)
- 
 
-        for x_t, t,v in self._solver.solve_iter(
-            self._generate_dynamics, 
+        for x_t, t, v in self._solver.solve_iter(
+            self._generate_dynamics,
             x_0,
             t_seq,
             *args_conditionals,
             **kwargs_conditionals,
         ):
-            yield t, x_t, () 
-    
+            yield t, x_t, ()
 
     def _generate_dynamics(
         self,
@@ -235,10 +239,10 @@ class FlowMatching(Base):
         **kwargs_conditionals,
     ):
 
-      
-        output = self.reverse_fn(x_t, t * self.time_scale, *args_conditionals, **kwargs_conditionals)
+        output = self.reverse_fn(
+            x_t, t * self.time_scale, *args_conditionals, **kwargs_conditionals
+        )
         return output
-    
 
     def _log_p0(self, x0):
         x0 = self._tree_flatten(x0)
@@ -255,7 +259,6 @@ class FlowMatching(Base):
         **kwargs_conditionals,
     ):
         device = tree_reduce_unique(lambda tensor: tensor.device, x1)
-        # device = "cuda"
         t_seq = self._prepare_t(steps).to(device)
         t_seq = 1 - t_seq  # from x1 to x0
         solver = self._solver if solver is None else self._get_solver(solver)[1]
@@ -326,8 +329,7 @@ class FlowMatching(Base):
         # compute Hutchinson divergence estimator E[z^T D_x(vt) z] = E[D_x(z^T vt) z)]
         vt_dot_z = torch.einsum("ijk,ijk->ik", flat_velocity, z)
         grad_vt_dot_z = [
-            gradient(vt_dot_z[..., i], x_t, create_graph=(z_samples > 1))
-            for i in range(z_samples)
+            gradient(vt_dot_z[..., i], x_t, create_graph=(z_samples > 1)) for i in range(z_samples)
         ]
         grad_vt_dot_z = [self._tree_flatten(g) for g in grad_vt_dot_z]
         grad_vt_dot_z = torch.stack(grad_vt_dot_z, dim=-1)
@@ -376,20 +378,16 @@ class ConditionalFlowMatching(FlowMatching):
             yield t, x_t, ()
 
 
-from token_slat.token_leader import TokenLeader
-from token_slat.token_argparser import parse_token_args
-from token_slat.selection import AdvancedStabilityTracker
-from easydict import EasyDict as edict
 class FlowMatching_faster(FlowMatching):
 
     def __init__(
-        self, 
-        reverse_fn, 
-        thresh = 1.0, 
-        ret_steps=2, 
-        solver_method='euler_faster_slat',
+        self,
+        reverse_fn,
+        thresh=1.0,
+        ret_steps=2,
+        solver_method="euler_faster_slat",
         solver_kwargs=None,
-        **kwargs
+        **kwargs,
     ):
 
         if solver_kwargs is None:
@@ -402,27 +400,29 @@ class FlowMatching_faster(FlowMatching):
         self.map_tokens = None
 
         self.slat_params = None
-            
+
         super().__init__(
             reverse_fn=reverse_fn,
             solver_method=solver_method,
             solver_kwargs=solver_kwargs,
-            **kwargs
+            **kwargs,
         )
 
     def _init_token_state(self, x_t_shape, device, args, model):
         self.LEADER.set_parameters(args)
-        if hasattr(model, 'dtype'):
-             self.model_dtype = model.dtype
-        elif hasattr(model, 'parameters'):
+        if hasattr(model, "dtype"):
+            self.model_dtype = model.dtype
+        elif hasattr(model, "parameters"):
             try:
                 self.model_dtype = next(model.parameters()).dtype
             except StopIteration:
                 pass
-  
-        self.stability_tracker.reset(device = device, num_tokens = x_t_shape[1],latent_channels = x_t_shape[2])
-        self.stability_tracker.coords_scores = self.coords_scores
 
+        if (self.slat_params or {}).get("slat_token_cache_enabled", False):
+            self.stability_tracker.reset(
+                device=device, num_tokens=x_t_shape[1], latent_channels=x_t_shape[2]
+            )
+            self.stability_tracker.coords_scores = self.coords_scores
 
     def generate_iter(
         self,
@@ -433,13 +433,74 @@ class FlowMatching_faster(FlowMatching):
     ):
         x_0 = self._generate_noise(x_shape, x_device)
         t_seq = self._prepare_t().to(x_device)
-        self._solver.thresh = self.slat_params['slat_thresh']
-        self._solver.ret_steps = self.slat_params['slat_warmup']
-        self._solver.carving_ratio = self.slat_params['slat_token_ratio']
+        slat_params = self.slat_params or {}
+        self._solver.thresh = slat_params.get("slat_thresh", self._solver.thresh)
+        self._solver.ret_steps = slat_params.get("slat_warmup", self._solver.ret_steps)
+        self._solver.step_cache_enabled = slat_params.get("slat_step_cache_enabled", True)
+        self._solver.step_cache_mode = slat_params.get("slat_step_cache_mode", "last")
+        self._solver.fixed_damping = float(slat_params.get("slat_fixed_damping", 0.5))
+        self._solver.risk_mode = slat_params.get("slat_risk_mode", "erde")
+        self._solver.force_compute_steps = slat_params.get("slat_force_compute_steps", [])
+        self._solver.token_cache_enabled = slat_params.get("slat_token_cache_enabled", False)
+        self._solver.carving_ratio = (
+            slat_params.get("slat_token_ratio", self._solver.carving_ratio)
+            if self._solver.token_cache_enabled
+            else 0.0
+        )
+        sparse_attention_config = {
+            "enabled": slat_params.get("slat_sparse_attention_enabled", False),
+            "mode": "fft_random_block",
+            "block_size": slat_params.get("slat_sparse_block_size", 128),
+            "physical_reorder_once": slat_params.get("slat_sparse_physical_reorder_once", True),
+            "block_score_aggregation": slat_params.get(
+                "slat_sparse_block_score_aggregation", "rms_energy"
+            ),
+            "global_candidate_blocks": slat_params.get(
+                "slat_sparse_global_candidate_blocks", "all"
+            ),
+            "global_sampling": slat_params.get("slat_sparse_global_sampling", "rank_linear"),
+            "local_blocks_per_query": slat_params.get("slat_sparse_local_blocks_per_query", 1),
+            "global_blocks_per_query": slat_params.get("slat_sparse_global_blocks_per_query", 1),
+            "random_seed": slat_params.get("slat_sparse_random_seed", 0),
+            "dynamic_block_size": {
+                "enabled": slat_params.get("slat_sparse_dynamic_block_size_enabled", True),
+                "target_density": slat_params.get("slat_sparse_dynamic_target_density", 0.22),
+                "max_density": slat_params.get("slat_sparse_dynamic_max_density", 0.30),
+                "min_block_size": slat_params.get("slat_sparse_dynamic_min_block_size", 64),
+                "max_block_size": slat_params.get("slat_sparse_dynamic_max_block_size", 256),
+                "block_alignment": slat_params.get("slat_sparse_dynamic_block_alignment", 16),
+                "min_num_blocks": slat_params.get("slat_sparse_dynamic_min_num_blocks", 4),
+                "max_num_blocks": slat_params.get("slat_sparse_dynamic_max_num_blocks", 32),
+                "min_average_kv_tokens": slat_params.get(
+                    "slat_sparse_dynamic_min_average_kv_tokens", 128
+                ),
+                "dense_fallback_tokens": slat_params.get(
+                    "slat_sparse_dynamic_dense_fallback_tokens", 256
+                ),
+            },
+            "token_stats": {
+                "enabled": slat_params.get("slat_sparse_token_stats_enabled", False),
+                "output_path": slat_params.get(
+                    "slat_sparse_token_stats_output_path",
+                    "./outputs/slat_attention_token_stats.jsonl",
+                ),
+            },
+            "block_visualization": {
+                "enabled": slat_params.get("slat_sparse_block_visualization_enabled", False),
+                "output_dir": slat_params.get(
+                    "slat_sparse_block_visualization_output_dir",
+                    "./outputs/slat_block_visualization",
+                ),
+                "write_html": slat_params.get("slat_sparse_block_visualization_write_html", True),
+                "write_json": slat_params.get("slat_sparse_block_visualization_write_json", True),
+            },
+        }
+        kwargs_conditionals = dict(kwargs_conditionals)
+        kwargs_conditionals["sparse_attention_config"] = sparse_attention_config
+        kwargs_conditionals["sparse_attention_coords_scores"] = self.coords_scores
 
- 
         for x_t, t, v in self._solver.solve_iter(
-            self._generate_dynamics, 
+            self._generate_dynamics,
             x_0,
             t_seq,
             self.LEADER,
@@ -447,8 +508,7 @@ class FlowMatching_faster(FlowMatching):
             *args_conditionals,
             **kwargs_conditionals,
         ):
-            yield t, x_t, () 
-
+            yield t, x_t, ()
 
     def _generate_dynamics(
         self,
@@ -457,64 +517,46 @@ class FlowMatching_faster(FlowMatching):
         *args_conditionals,
         **kwargs_conditionals,
     ):
-     
-        output = self.reverse_fn(x_t, t * self.time_scale, *args_conditionals, **kwargs_conditionals)
+
+        output = self.reverse_fn(
+            x_t, t * self.time_scale, *args_conditionals, **kwargs_conditionals
+        )
         return output
-    
 
-    
     def generate(self, x_shape, x_device, *args_conditionals, **kwargs_conditionals):
-        B,N,C = x_shape
-        model = self.reverse_fn
-        self._init_token_state((B, N, C), x_device, self.args, model)
-       
-        for _, xt, _ in self.generate_iter(
-            x_shape,
-            x_device,
-            *args_conditionals,
-            **kwargs_conditionals,
-        ):
-           
-            pass
-        return xt
+        self._init_token_state(x_shape, x_device, self.args, self.reverse_fn)
+        try:
+            return super().generate(x_shape, x_device, *args_conditionals, **kwargs_conditionals)
+        finally:
+            self.stability_tracker.coords_scores = None
+            self.stability_tracker.cached_streak_counter = None
+            self.stability_tracker.prev_pred_v = None
 
 
-
-# ——————————————————————————————————————————————————————————————————
-# Easy version
 class FlowMatching_easy(FlowMatching):
-    """
-    Inherits from FlowMatching and integrates the Easy solver.
-    If your base class is ConditionalFlowMatching, change the parent class in parentheses to ConditionalFlowMatching.
-    """
+    """SLaT flow matching with the Easy residual solver."""
 
     def __init__(
-        self, 
-        reverse_fn, 
-        thresh = 1.0, 
-        ret_steps=2, 
-        solver_method='euler_easy_slat',
+        self,
+        reverse_fn,
+        thresh=1.0,
+        ret_steps=2,
+        solver_method="euler_easy_slat",
         solver_kwargs=None,
-        **kwargs
+        **kwargs,
     ):
-        # Automatically initialize solver_kwargs
+
         if solver_kwargs is None:
             solver_kwargs = {}
-        
-        # Inject Easy core parameters into solver_kwargs
-        # Use setdefault so users can override these values in solver_kwargs
-        # solver_kwargs.setdefault("thresh", 1.0)
-        # solver_kwargs.setdefault("ret_steps", 2)
-        # 1.0:20-step，2.0：21-step, 3.0:22-step
+
         solver_kwargs.setdefault("thresh", 2.5)
         solver_kwargs.setdefault("ret_steps", 2)
-            
-        # Call parent initialization
+
         super().__init__(
             reverse_fn=reverse_fn,
             solver_method=solver_method,
             solver_kwargs=solver_kwargs,
-            **kwargs
+            **kwargs,
         )
 
     def generate_iter(
@@ -526,20 +568,16 @@ class FlowMatching_easy(FlowMatching):
     ):
         x_0 = self._generate_noise(x_shape, x_device)
         t_seq = self._prepare_t().to(x_device)
- 
-        # Step iteration
+
         for x_t, t, v in self._solver.solve_iter(
-            self._generate_dynamics, # model function
+            self._generate_dynamics,
             x_0,
             t_seq,
             *args_conditionals,
             **kwargs_conditionals,
         ):
-            yield t, x_t, () # result
-     
-        # import pdb; pdb.set_trace()
+            yield t, x_t, ()
 
-    # ⭐
     def _generate_dynamics(
         self,
         x_t,
@@ -547,45 +585,16 @@ class FlowMatching_easy(FlowMatching):
         *args_conditionals,
         **kwargs_conditionals,
     ):
-        # Backbone forward pass; the main tensor is each voxel latent with dimension 8
-        # print("x_t.shape,t", x_t.shape, t, args_conditionals[0].shape, args_conditionals[1].shape)
-        # print("x_t.shape,t", x_t.shape, t, args_conditionals[0].shape, args_conditionals[1].shape)
 
-        # import pdb; pdb.set_trace()
-        # denoising network
         return self.reverse_fn(x_t, t * self.time_scale, *args_conditionals, **kwargs_conditionals)
 
 
-
-# ——————————————————————————————————————————————————————————————————
-# Taylor version
-from taylor_utils_slat import (
-    derivative_approximation,
-    taylor_cal_type,
-    taylor_cache_init,
-    taylor_formula,
-    taylor_init,
-)
 class FlowMatching_taylorseer(FlowMatching):
-    """
-    Inherits from FlowMatching and integrates the TaylorSeer solver.
-    If your base class is ConditionalFlowMatching, change the parent class in parentheses to ConditionalFlowMatching.
-    """
+    """SLaT flow matching with TaylorSeer extrapolation."""
 
-    def __init__(
-        self, 
-        reverse_fn, 
-        solver_method='euler', 
-        solver_kwargs=None,
-        **kwargs
-    ):
-            
-        # Call parent initialization
-        super().__init__(
-            reverse_fn=reverse_fn,
-            solver_method=solver_method,
-            **kwargs
-        )
+    def __init__(self, reverse_fn, solver_method="euler", solver_kwargs=None, **kwargs):
+
+        super().__init__(reverse_fn=reverse_fn, solver_method=solver_method, **kwargs)
         self.taylor_dic, self.current = taylor_init(self.inference_steps)
 
     def generate_iter(
@@ -598,18 +607,16 @@ class FlowMatching_taylorseer(FlowMatching):
         x_0 = self._generate_noise(x_shape, x_device)
         t_seq = self._prepare_t().to(x_device)
         self.taylor_dic, self.current = taylor_init(self.inference_steps)
-        
-        # Step iteration
+
         for x_t, t, v in self._solver.solve_iter(
-            self._generate_dynamics, # model function
+            self._generate_dynamics,
             x_0,
             t_seq,
             *args_conditionals,
             **kwargs_conditionals,
         ):
-            yield t, x_t, () # result
-     
-    
+            yield t, x_t, ()
+
     def _generate_dynamics(
         self,
         x_t,
@@ -618,21 +625,17 @@ class FlowMatching_taylorseer(FlowMatching):
         **kwargs_conditionals,
     ):
         taylor_cal_type(self.taylor_dic, self.current)
-        self.current['stream'] = 'final'
-        self.current['layer'] = 'final'
-        self.current['module'] = 'final'
+        self.current["stream"] = "final"
+        self.current["layer"] = "final"
+        self.current["module"] = "final"
         taylor_cache_init(self.taylor_dic, self.current)
 
-        # 4. self.reverse_fn gets the predicted velocity
-        if self.current['type'] == 'full':
+        if self.current["type"] == "full":
             v = self.reverse_fn(x_t, t * self.time_scale, *args_conditionals, **kwargs_conditionals)
             derivative_approximation(self.taylor_dic, self.current, v)
-            print("Do not skip")
-            
-        elif self.current['type'] == 'taylor':
-            print("Skip")
+
+        elif self.current["type"] == "taylor":
             v = taylor_formula(self.taylor_dic, self.current)
 
-        self.current['step'] += 1
-        return  v
- 
+        self.current["step"] += 1
+        return v

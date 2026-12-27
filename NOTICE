@@ -1,0 +1,18 @@
+Fast-SAM3Dv2
+
+This project builds on SAM 3D Objects by Meta Platforms, Inc. and affiliates.
+Upstream source: https://github.com/facebookresearch/sam-3d-objects
+See LICENSE-SAM for the SAM License.
+
+Changes include inference entry points, caching and spectral scoring, block-sparse
+attention, memory-efficient surface extraction, and tests. Original copyright
+headers and third-party notices are retained in the relevant source files.
+
+Model weights, example images and generated assets are distributed separately
+from this source tree.
+
+The Gaussian renderer and representation utilities contain code from
+Inria GRAPHDECO. See licenses/LicenseRef-Inria.md and the file headers.
+Upstream license: https://github.com/graphdeco-inria/gaussian-splatting/blob/main/LICENSE.md
+The FlexiCubes implementation retains the NVIDIA copyright notice and
+Apache License 2.0 terms. See https://www.apache.org/licenses/LICENSE-2.0.

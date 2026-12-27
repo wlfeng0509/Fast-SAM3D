@@ -300,7 +300,7 @@ class SparseStructureFlowTdfyWrapper(SparseStructureFlowModel):
         assert n_voxels - cube_root < 1e-6
         x = x.view(x.shape[0], x.shape[1], n_voxels, n_voxels, n_voxels)
         input = DataType(x, pose)
-        
+
         output = super().forward(input, t, cond)
 
         h = output.shape

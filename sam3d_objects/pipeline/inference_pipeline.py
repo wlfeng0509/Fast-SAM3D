@@ -1,28 +1,25 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 import os
-import sys
-current_dir = os.path.dirname(os.path.abspath(__file__))
-if current_dir not in sys.path:
-    sys.path.insert(0, current_dir)
-
 from tqdm import tqdm
 import torch
 from loguru import logger
 from functools import wraps
 from torch.utils._pytree import tree_map_only
-import time
-from fft.fft2d import calculate_slope_robust,calculate_hfer_robust, preprocess_for_fft_masked
-from fft.fft3d import get_coords_value,analyze_voxel_frequency, plot_spatial_heatmap, plot_freq_domain,process_and_visualize, plot_coords_scores_to_html
+from sam3d_objects.acceleration.spectrum_3d import voxel_scores
+from sam3d_objects.pipeline.runtime import generator_config, share_frozen_backbones
+
 
 def set_attention_backend():
-    if torch.cuda.is_available():
-        gpu_name = torch.cuda.get_device_name(0)
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
+        return
+    if "ATTN_BACKEND" not in os.environ:
+        try:
+            __import__("flash_attn")
+        except (ImportError, OSError):
+            logger.info("FlashAttention is unavailable, using PyTorch SDPA.")
+        else:
+            os.environ["ATTN_BACKEND"] = "flash_attn"
 
-    logger.info(f"GPU name is {gpu_name}")
-    if "A100" in gpu_name or "H100" in gpu_name or "H200" in gpu_name:
-        # logger.info("Use flash_attn")
-        os.environ["ATTN_BACKEND"] = "flash_attn"
-        os.environ["SPARSE_ATTN_BACKEND"] = "flash_attn"
 
 set_attention_backend()
 
@@ -43,8 +40,6 @@ from sam3d_objects.pipeline.inference_utils import (
     SLAT_STD,
     downsample_with_feature_fusion,
     calculate_adaptive_factor,
-
-    prune_sparse_structure,
 )
 
 from sam3d_objects.model.io import (
@@ -60,8 +55,8 @@ from safetensors.torch import load_file
 class InferencePipeline:
     def __init__(
         self,
-        ss_generator_config_path,   
-        ss_generator_ckpt_path, 
+        ss_generator_config_path,
+        ss_generator_ckpt_path,
         slat_generator_config_path,
         slat_generator_ckpt_path,
         ss_decoder_config_path,
@@ -74,7 +69,6 @@ class InferencePipeline:
         slat_decoder_gs_4_ckpt_path=None,
         ss_encoder_config_path=None,
         ss_encoder_ckpt_path=None,
-
         decode_formats=["gaussian", "mesh"],
         dtype="bfloat16",
         pad_size=1.0,
@@ -82,13 +76,11 @@ class InferencePipeline:
         device="cuda",
         ss_preprocessor=preprocess_utils.get_default_preprocessor(),
         slat_preprocessor=preprocess_utils.get_default_preprocessor(),
-
         ss_condition_input_mapping=["image"],
         slat_condition_input_mapping=["image"],
-
         pose_decoder_name="default",
         workspace_dir="",
-        downsample_ss_dist=0,  
+        downsample_ss_dist=0,
         ss_inference_steps=25,
         ss_rescale_t=3,
         ss_cfg_strength=7,
@@ -98,13 +90,15 @@ class InferencePipeline:
         slat_rescale_t=3,
         slat_cfg_strength=5,
         slat_cfg_interval=[0, 500],
-
         rendering_engine: str = "nvdiffrast",  # nvdiffrast OR pytorch3d,
         shape_model_dtype=None,
-        compile_model=False, 
+        compile_model=False,
         slat_mean=SLAT_MEAN,
         slat_std=SLAT_STD,
     ):
+        self.ss_params = {}
+        self.slat_params = {}
+        self.enable_mesh = False
         self.rendering_engine = rendering_engine
         self.device = torch.device(device)
         self.compile_model = compile_model
@@ -133,36 +127,30 @@ class InferencePipeline:
             if shape_model_dtype is None:
                 self.shape_model_dtype = self.dtype
             else:
-                self.shape_model_dtype = self._get_dtype(shape_model_dtype) 
-
+                self.shape_model_dtype = self._get_dtype(shape_model_dtype)
 
             # Setup preprocessors
             self.pose_decoder = self.init_pose_decoder(ss_generator_config_path, pose_decoder_name)
-            self.ss_preprocessor = self.init_ss_preprocessor(ss_preprocessor, ss_generator_config_path)
-            self.slat_preprocessor = slat_preprocessor
-    
-            logger.info("Loading model weights...")
-    
-            ss_generator = self.init_ss_generator(
-                ss_generator_config_path, ss_generator_ckpt_path
+            self.ss_preprocessor = self.init_ss_preprocessor(
+                ss_preprocessor, ss_generator_config_path
             )
+            self.slat_preprocessor = slat_preprocessor
+
+            logger.info("Loading model weights...")
+
+            ss_generator = self.init_ss_generator(ss_generator_config_path, ss_generator_ckpt_path)
 
             slat_generator = self.init_slat_generator(
                 slat_generator_config_path, slat_generator_ckpt_path
             )
 
-            ss_decoder = self.init_ss_decoder(
-                ss_decoder_config_path, ss_decoder_ckpt_path
-            )
-            ss_encoder = self.init_ss_encoder(
-                ss_encoder_config_path, ss_encoder_ckpt_path
-            )
+            ss_decoder = self.init_ss_decoder(ss_decoder_config_path, ss_decoder_ckpt_path)
+            ss_encoder = self.init_ss_encoder(ss_encoder_config_path, ss_encoder_ckpt_path)
             slat_decoder_gs = self.init_slat_decoder_gs(
                 slat_decoder_gs_config_path, slat_decoder_gs_ckpt_path
             )
-            slat_decoder_gs_4 = self.init_slat_decoder_gs(
-                slat_decoder_gs_4_config_path, slat_decoder_gs_4_ckpt_path
-            )
+            self._gs4_config = (slat_decoder_gs_4_config_path, slat_decoder_gs_4_ckpt_path)
+            slat_decoder_gs_4 = None
             slat_decoder_mesh = self.init_slat_decoder_mesh(
                 slat_decoder_mesh_config_path, slat_decoder_mesh_ckpt_path
             )
@@ -179,6 +167,7 @@ class InferencePipeline:
                 "slat_condition_embedder": slat_condition_embedder,
             }
 
+            share_frozen_backbones(self.condition_embedders)
             self.override_ss_generator_cfg_config(
                 ss_generator,
                 cfg_strength=ss_cfg_strength,
@@ -195,7 +184,6 @@ class InferencePipeline:
                 cfg_interval=slat_cfg_interval,
             )
 
-          
             self.models = torch.nn.ModuleDict(
                 {
                     "ss_generator": ss_generator,
@@ -208,12 +196,12 @@ class InferencePipeline:
                 }
             )
             logger.info("Loading model weights completed!")
-            
+
             if self.compile_model:
                 logger.info("Compiling model...")
                 self._compile()
                 logger.info("Model compilation completed!")
-            self.slat_mean = torch.tensor(slat_mean) 
+            self.slat_mean = torch.tensor(slat_mean)
             self.slat_std = torch.tensor(slat_std)
 
     def _compile(self):
@@ -227,9 +215,7 @@ class InferencePipeline:
             @wraps(f)
             def wrapped(*args, **kwargs):
                 outputs = f(*args, **kwargs)
-                return tree_map_only(
-                    torch.Tensor, lambda t: t.clone() if t.is_cuda else t, outputs
-                )
+                return tree_map_only(torch.Tensor, lambda t: t.clone() if t.is_cuda else t, outputs)
 
             return wrapped
 
@@ -237,7 +223,7 @@ class InferencePipeline:
             torch.compile(
                 self.embed_condition,
                 mode=compile_mode,
-                fullgraph=True, 
+                fullgraph=True,
             )
         )
         self.models["ss_generator"].reverse_fn.inner_forward = clone_output_wrapper(
@@ -258,7 +244,6 @@ class InferencePipeline:
 
         self._warmup()
 
-
     def _warmup(self, num_warmup_iters=3):
 
         test_image = np.ones((512, 512, 4), dtype=np.uint8) * 255
@@ -272,22 +257,23 @@ class InferencePipeline:
             ss_input_dict = self.preprocess_image(image, self.ss_preprocessor)
             slat_input_dict = self.preprocess_image(image, self.slat_preprocessor)
 
-            ss_return_dict = self.sample_sparse_structure(ss_input_dict)
-            coords = ss_return_dict["coords"]
-            slat = self.sample_slat(slat_input_dict, coords)
+            output, tokens, scores = self.sample_sparse_structure(ss_input_dict)
+            self.sample_slat(
+                slat_input_dict, output["coords"], map_tokens=tokens, coords_scores=scores
+            )
 
     def instantiate_and_load_from_pretrained(
         self,
         config,
-        ckpt_path,  
+        ckpt_path,
         state_dict_fn=None,
         state_dict_key="state_dict",
-        device="cuda", 
+        device="cuda",
     ):
         model = instantiate(config)
 
         if ckpt_path.endswith(".safetensors"):
-            state_dict = load_file(ckpt_path, device="cuda")
+            state_dict = load_file(ckpt_path, device="cpu")
             if state_dict_fn is not None:
                 state_dict = state_dict_fn(state_dict)
             model.load_state_dict(state_dict, strict=False)
@@ -299,6 +285,7 @@ class InferencePipeline:
                 ckpt_path,
                 strict=True,
                 device="cpu",
+                keep_device=True,
                 freeze=True,
                 eval=True,
                 state_dict_key=state_dict_key,
@@ -310,25 +297,26 @@ class InferencePipeline:
 
     def init_pose_decoder(self, ss_generator_config_path, pose_decoder_name):
         if pose_decoder_name is None:
-            pose_decoder_name = OmegaConf.load(os.path.join(self.workspace_dir, ss_generator_config_path))["module"]["pose_target_convention"]
+            pose_decoder_name = generator_config(self.workspace_dir, ss_generator_config_path)[
+                "module"
+            ]["pose_target_convention"]
         logger.info(f"Using pose decoder: {pose_decoder_name}")
-        return get_pose_decoder(pose_decoder_name) 
-
+        return get_pose_decoder(pose_decoder_name)
 
     def init_ss_preprocessor(self, ss_preprocessor, ss_generator_config_path):
         if ss_preprocessor is not None:
             return ss_preprocessor
-        config = OmegaConf.load(os.path.join(self.workspace_dir, ss_generator_config_path))["tdfy"]["val_preprocessor"]
+        config = generator_config(self.workspace_dir, ss_generator_config_path)["tdfy"][
+            "val_preprocessor"
+        ]
         return instantiate(config)
-    
-    def init_ss_generator(self, ss_generator_config_path, ss_generator_ckpt_path):
-        config = OmegaConf.load(
-            os.path.join(self.workspace_dir, ss_generator_config_path)
-        )["module"]["generator"]["backbone"]
 
-        state_dict_prefix_func = filter_and_remove_prefix_state_dict_fn(
-            "_base_models.generator."
-        )
+    def init_ss_generator(self, ss_generator_config_path, ss_generator_ckpt_path):
+        config = generator_config(self.workspace_dir, ss_generator_config_path)["module"][
+            "generator"
+        ]["backbone"]
+
+        state_dict_prefix_func = filter_and_remove_prefix_state_dict_fn("_base_models.generator.")
 
         return self.instantiate_and_load_from_pretrained(
             config,
@@ -338,14 +326,11 @@ class InferencePipeline:
         )
 
     def init_slat_generator(self, slat_generator_config_path, slat_generator_ckpt_path):
-        config = OmegaConf.load(
-            os.path.join(self.workspace_dir, slat_generator_config_path)
-        )["module"]["generator"]["backbone"]
+        config = generator_config(self.workspace_dir, slat_generator_config_path)["module"][
+            "generator"
+        ]["backbone"]
 
-
-        state_dict_prefix_func = filter_and_remove_prefix_state_dict_fn(
-            "_base_models.generator."
-        )
+        state_dict_prefix_func = filter_and_remove_prefix_state_dict_fn("_base_models.generator.")
         return self.instantiate_and_load_from_pretrained(
             config,
             os.path.join(self.workspace_dir, slat_generator_ckpt_path),
@@ -353,13 +338,10 @@ class InferencePipeline:
             device=self.device,
         )
 
-
     def init_ss_encoder(self, ss_encoder_config_path, ss_encoder_ckpt_path):
         if ss_encoder_ckpt_path is not None:
-    
-            config = OmegaConf.load(
-                os.path.join(self.workspace_dir, ss_encoder_config_path)
-            )
+
+            config = OmegaConf.load(os.path.join(self.workspace_dir, ss_encoder_config_path))
             if "pretrained_ckpt_path" in config:
                 del config["pretrained_ckpt_path"]
             return self.instantiate_and_load_from_pretrained(
@@ -371,11 +353,8 @@ class InferencePipeline:
         else:
             return None
 
-
     def init_ss_decoder(self, ss_decoder_config_path, ss_decoder_ckpt_path):
-        config = OmegaConf.load(
-            os.path.join(self.workspace_dir, ss_decoder_config_path)
-        )
+        config = OmegaConf.load(os.path.join(self.workspace_dir, ss_decoder_config_path))
         if "pretrained_ckpt_path" in config:
             del config["pretrained_ckpt_path"]
         return self.instantiate_and_load_from_pretrained(
@@ -384,43 +363,39 @@ class InferencePipeline:
             device=self.device,
             state_dict_key=None,
         )
-    
-    def init_slat_decoder_gs(
-        self, slat_decoder_gs_config_path, slat_decoder_gs_ckpt_path
-    ):
+
+    def init_slat_decoder_gs(self, slat_decoder_gs_config_path, slat_decoder_gs_ckpt_path):
         if slat_decoder_gs_config_path is None:
             return None
         else:
             return self.instantiate_and_load_from_pretrained(
-                OmegaConf.load(
-                    os.path.join(self.workspace_dir, slat_decoder_gs_config_path)
-                ),
+                OmegaConf.load(os.path.join(self.workspace_dir, slat_decoder_gs_config_path)),
                 os.path.join(self.workspace_dir, slat_decoder_gs_ckpt_path),
                 device=self.device,
                 state_dict_key=None,
             )
-        
-    def init_slat_decoder_mesh(
-        self, slat_decoder_mesh_config_path, slat_decoder_mesh_ckpt_path
-    ):
+
+    def init_slat_decoder_mesh(self, slat_decoder_mesh_config_path, slat_decoder_mesh_ckpt_path):
         return self.instantiate_and_load_from_pretrained(
-            OmegaConf.load(
-                os.path.join(self.workspace_dir, slat_decoder_mesh_config_path)
-            ),
+            OmegaConf.load(os.path.join(self.workspace_dir, slat_decoder_mesh_config_path)),
             os.path.join(self.workspace_dir, slat_decoder_mesh_ckpt_path),
             device=self.device,
             state_dict_key=None,
         )
 
-    def init_ss_condition_embedder(
-        self, ss_generator_config_path, ss_generator_ckpt_path
-    ):
-        conf = OmegaConf.load(
-            os.path.join(self.workspace_dir, ss_generator_config_path)
-        )
+    def init_ss_condition_embedder(self, ss_generator_config_path, ss_generator_ckpt_path):
+        conf = generator_config(self.workspace_dir, ss_generator_config_path)
         if "condition_embedder" in conf["module"]:
+            embedder = conf.module.condition_embedder.backbone
+            if ss_generator_ckpt_path.endswith(".ckpt"):
+                # Strict checkpoint loading supplies the entire DINO state.
+                for layer, _ in embedder.get("embedder_list", []):
+                    if str(layer.get("_target_", "")).endswith(".dino.Dino"):
+                        options = layer.get("backbone_kwargs") or {}
+                        options["pretrained"] = False
+                        layer.backbone_kwargs = options
             return self.instantiate_and_load_from_pretrained(
-                conf["module"]["condition_embedder"]["backbone"],
+                embedder,
                 os.path.join(self.workspace_dir, ss_generator_ckpt_path),
                 state_dict_fn=filter_and_remove_prefix_state_dict_fn(
                     "_base_models.condition_embedder."
@@ -430,13 +405,8 @@ class InferencePipeline:
         else:
             return None
 
-    def init_slat_condition_embedder(
-        self, slat_generator_config_path, slat_generator_ckpt_path
-    ):
-        return self.init_ss_condition_embedder(
-            slat_generator_config_path, slat_generator_ckpt_path
-        )
-
+    def init_slat_condition_embedder(self, slat_generator_config_path, slat_generator_ckpt_path):
+        return self.init_ss_condition_embedder(slat_generator_config_path, slat_generator_ckpt_path)
 
     def override_ss_generator_cfg_config(
         self,
@@ -487,7 +457,6 @@ class InferencePipeline:
             rescale_t,
         )
 
-
     def run(
         self,
         image: Union[None, Image.Image, np.ndarray],
@@ -495,8 +464,8 @@ class InferencePipeline:
         seed=42,
         stage1_only=False,
         with_mesh_postprocess=True,
-        with_texture_baking=True, 
-        use_vertex_color=False,  
+        with_texture_baking=True,
+        use_vertex_color=False,
         stage1_inference_steps=None,
         stage2_inference_steps=None,
         use_stage1_distillation=False,
@@ -516,12 +485,12 @@ class InferencePipeline:
         # This should only happen if called from demo
         image = self.merge_image_and_mask(image, mask)
         with self.device:
-   
+
             ss_input_dict = self.preprocess_image(image, self.ss_preprocessor)
             slat_input_dict = self.preprocess_image(image, self.slat_preprocessor)
 
             torch.manual_seed(seed)
-            ss_return_dict = self.sample_sparse_structure(
+            ss_return_dict, map_tokens, scores = self.sample_sparse_structure(
                 ss_input_dict,
                 inference_steps=stage1_inference_steps,
                 use_distillation=use_stage1_distillation,
@@ -530,22 +499,25 @@ class InferencePipeline:
 
             if "scale" in ss_return_dict:
                 logger.info(f"Rescaling scale by {ss_return_dict['downsample_factor']}")
-                ss_return_dict["scale"] = ss_return_dict["scale"] * ss_return_dict["downsample_factor"]
+                ss_return_dict["scale"] = (
+                    ss_return_dict["scale"] * ss_return_dict["downsample_factor"]
+                )
             if stage1_only:
                 logger.info("Finished!")
                 ss_return_dict["voxel"] = ss_return_dict["coords"][:, 1:] / 64 - 0.5
                 return ss_return_dict
             coords = ss_return_dict["coords"]
-            stage2_inference_steps = 4
             slat = self.sample_slat(
                 slat_input_dict,
                 coords,
                 inference_steps=stage2_inference_steps,
+                map_tokens=map_tokens,
+                coords_scores=scores,
                 use_distillation=use_stage2_distillation,
             )
-         
+
             outputs = self.decode_slat(
-                slat, self.decode_formats if decode_formats is None else decode_formats
+                map_tokens, slat, self.decode_formats if decode_formats is None else decode_formats
             )
             outputs = self.postprocess_slat_output(
                 outputs, with_mesh_postprocess, with_texture_baking, use_vertex_color
@@ -561,15 +533,16 @@ class InferencePipeline:
         self, outputs, with_mesh_postprocess, with_texture_baking, use_vertex_color
     ):
         logger.info(
-            f"Postprocessing mesh with option with_meshpostprocess {with_mesh_postprocess}, with_texture_baking {with_texture_baking},use_vertex_color {use_vertex_color}")
-        
+            f"Postprocessing mesh with option with_meshpostprocess {with_mesh_postprocess}, with_texture_baking {with_texture_baking},use_vertex_color {use_vertex_color}"
+        )
+
         if "mesh" in outputs:
             glb = postprocessing_utils.to_glb(
                 outputs["gaussian"][0],
                 outputs["mesh"][0],
                 # Optional parameters
-                simplify=0.95,  
-                texture_size=1024,  
+                simplify=0.95,
+                texture_size=1024,
                 verbose=False,
                 with_mesh_postprocess=with_mesh_postprocess,
                 with_texture_baking=with_texture_baking,
@@ -603,12 +576,11 @@ class InferencePipeline:
             if mask.ndim == 2:
                 mask = mask[..., None]
 
-            logger.info(f"Replacing alpha channel with the provided mask")
+            logger.info("Replacing alpha channel with the provided mask")
             assert mask.shape[:2] == image.shape[:2]
             image = np.concatenate([image[..., :3], mask], axis=-1)
 
-        image = np.array(image)
-        return image
+        return np.asarray(image)
 
     def decode_slat(
         self,
@@ -626,35 +598,27 @@ class InferencePipeline:
         Returns:
             dict: The decoded structured latent.
         """
-        logger.info("Decoding sparse latent...")
         ret = {}
         with torch.no_grad():
             if "mesh" in formats:
-                m_s_time = time.time()
-                self.models["slat_decoder_mesh"].map = map 
-
-                ret["mesh"] = self.models["slat_decoder_mesh"](slat)
-
-                m_e_time = time.time()
-                diff_m_time = m_e_time- m_s_time
-
+                decoder = self.models["slat_decoder_mesh"]
+                decoder.map = map
+                try:
+                    ret["mesh"] = decoder(slat)
+                finally:
+                    decoder.map = None
             if "gaussian" in formats:
-                g_s_time = time.time()
                 ret["gaussian"] = self.models["slat_decoder_gs"](slat)
-                g_e_time = time.time()
-                diff_g_time = g_e_time- g_s_time
-
             if "gaussian_4" in formats:
+                if self.models["slat_decoder_gs_4"] is None:
+                    self.models["slat_decoder_gs_4"] = self.init_slat_decoder_gs(*self._gs4_config)
+                if self.models["slat_decoder_gs_4"] is None:
+                    raise ValueError("No gaussian_4 decoder configured")
                 ret["gaussian_4"] = self.models["slat_decoder_gs_4"](slat)
-
-
-        logger.info(f"decoder finish !  mesh: {diff_m_time:.2f} , gs : {diff_g_time:.2f}")
         return ret
-   
 
     def is_mm_dit(self, model_name="ss_generator"):
         return hasattr(self.models[model_name].reverse_fn.backbone, "latent_mapping")
-
 
     def embed_condition(self, condition_embedder, *args, **kwargs):
         if condition_embedder is not None:
@@ -662,13 +626,9 @@ class InferencePipeline:
             return tokens, None, None
         return None, args, kwargs
 
-
-
     def get_condition_input(self, condition_embedder, input_dict, input_mapping):
         condition_args = self.map_input_keys(input_dict, input_mapping)
-        condition_kwargs = {
-            k: v for k, v in input_dict.items() if k not in input_mapping
-        }
+        condition_kwargs = {k: v for k, v in input_dict.items() if k not in input_mapping}
         logger.info("Running condition embedder ...")
         embedded_cond, condition_args, condition_kwargs = self.embed_condition(
             condition_embedder, *condition_args, **condition_kwargs
@@ -680,11 +640,14 @@ class InferencePipeline:
             condition_kwargs = {}
         return condition_args, condition_kwargs
 
-
     def sample_sparse_structure(
-        self, ss_input_dict: dict, inference_steps=None, use_distillation=False,hfer_2d =0, ss_params = None,
+        self,
+        ss_input_dict: dict,
+        inference_steps=None,
+        use_distillation=False,
+        hfer_2d=0,
+        ss_params=None,
     ):
-        logger.info("sample_sparse_structurer begin !")
         ss_generator = self.models["ss_generator"]
         ss_decoder = self.models["ss_decoder"]
 
@@ -701,7 +664,6 @@ class InferencePipeline:
         if inference_steps:
             ss_generator.inference_steps = inference_steps
 
-
         image = ss_input_dict["image"]
         bs = image.shape[0]
         logger.info(
@@ -715,128 +677,83 @@ class InferencePipeline:
 
         with torch.no_grad():
             with torch.autocast(device_type="cuda", dtype=self.shape_model_dtype):
-        
+
                 if self.is_mm_dit():
                     latent_shape_dict = {
                         k: (bs,) + (v.pos_emb.shape[0], v.input_layer.in_features)
                         for k, v in ss_generator.reverse_fn.backbone.latent_mapping.items()
                     }
-    
+
                 else:
                     latent_shape_dict = (bs,) + (4096, 8)
 
-
-                print(self.ss_condition_input_mapping)
                 condition_args, condition_kwargs = self.get_condition_input(
                     self.condition_embedders["ss_condition_embedder"],
                     ss_input_dict,
                     self.ss_condition_input_mapping,
                 )
-             
-                logger.info("ss generator begin !")
-                ss_time= time.time()
+
                 ss_generator.decoder = ss_decoder
 
                 ss_generator.ss_params = self.ss_params
                 return_dict = ss_generator(
-                    latent_shape_dict, 
+                    latent_shape_dict,
                     image.device,
                     *condition_args,
                     **condition_kwargs,
                 )
-                
-                end_time= time.time()
-                diff_time = end_time-ss_time
-                logger.info(f"ss generator finish !: {diff_time:.2f}")
-                
 
                 if not self.is_mm_dit():
                     return_dict = {"shape": return_dict}
 
                 shape_latent = return_dict["shape"]
 
-             
-                logger.info("ss decoder begin !")
                 ss = ss_decoder(
                     shape_latent.permute(0, 2, 1)
                     .contiguous()
                     .view(shape_latent.shape[0], 8, 16, 16, 16)
                 )
-                logger.info("ss decoder finish !")
-        
-                coords_raw = torch.argwhere(ss > 0)[:, [0, 2, 3, 4]].int()
-                coords_value = get_coords_value(ss) 
-                coords_scores ,hfer_3d = process_and_visualize(coords_value, output_dir="./visualization", filter_radius=8 , draw_spatial = True, draw_freq = False)
-                # print(coords_scores.shape,hfer_3d)
-
-                # downsample output
+                coords_raw, coords_scores, hfer_3d = voxel_scores(ss)
                 return_dict["coords_original"] = coords_raw
-                original_shape = coords_raw.shape
-
-                # if self.downsample_ss_dist > 0:
-                #     coords = prune_sparse_structure(
-                #         coords_raw,
-                #         max_neighbor_axes_dist=self.downsample_ss_dist,
-                #     )
-
-                sample_type = "raw"
-                # print(self.enable_mesh)
-                # import pdb;pdb.set_trace()
+                factor = 1
                 if self.enable_mesh:
-                    sample_type = "double"
-                    print("Enable_mesh_aggregation!")
-
-                if sample_type == "raw":
-                    factor = 1
-                    coords, coords_scores, downsample_factor = downsample_with_feature_fusion(
-                    coords_raw, 
-                    coords_scores, 
-                    max_coords=42000, 
-                    downsample_factor = factor,
-                    fusion_mode='max') 
-
-                if sample_type == "double": 
-                    factor,score = calculate_adaptive_factor(hfer_2d, hfer_3d,
-                                                             high_thresh = self.mesh_params['mesh_spectral_threshold_high'],
-                                                             low_thresh =self.mesh_params['mesh_spectral_threshold_low'] )
-                    coords, coords_scores, downsample_factor = downsample_with_feature_fusion(
-                    coords_raw, 
-                    coords_scores, 
-                    max_coords=42000, 
-                    downsample_factor = factor,
-                    fusion_mode='max') 
-
-
-                logger.info(
-                    f"Downsampled coords from {original_shape[0]} to {coords.shape[0]}"
+                    factor, _ = calculate_adaptive_factor(
+                        hfer_2d,
+                        hfer_3d,
+                        high_thresh=self.mesh_params["mesh_spectral_threshold_high"],
+                        low_thresh=self.mesh_params["mesh_spectral_threshold_low"],
+                    )
+                coords, coords_scores, downsample_factor = downsample_with_feature_fusion(
+                    coords_raw,
+                    coords_scores,
+                    max_coords=42000,
+                    downsample_factor=factor,
+                    fusion_mode="max",
                 )
                 return_dict["coords"] = coords
-                return_dict["downsample_factor"] = downsample_factor 
-                
+                return_dict["downsample_factor"] = downsample_factor
 
         ss_generator.inference_steps = prev_inference_steps
-        logger.info("sample_sparse_structurer finish !")
-        k_map_shap = getattr(ss_generator, 'k_map_shap', None)
-        return return_dict,k_map_shap,coords_scores
+        k_map_shap = getattr(ss_generator, "k_map_shap", None)
+        return return_dict, k_map_shap, coords_scores
 
     def sample_slat(
         self,
         slat_input: dict,
         coords: torch.Tensor,
         inference_steps=25,
-        map_tokens = None,
-        coords_scores = None,
+        map_tokens=None,
+        coords_scores=None,
         use_distillation=False,
     ) -> sp.SparseTensor:
-          
+
         image = slat_input["image"]
         DEVICE = image.device
         slat_generator = self.models["slat_generator"]
-        slat_generator.map_tokens =  map_tokens
+        slat_generator.map_tokens = map_tokens
         slat_generator.coords_scores = coords_scores
 
-
-        latent_shape = (image.shape[0],) + (coords.shape[0], 8) 
+        latent_shape = (image.shape[0],) + (coords.shape[0], 8)
         prev_inference_steps = slat_generator.inference_steps
 
         if inference_steps:
@@ -864,26 +781,18 @@ class InferencePipeline:
                     slat_input,
                     self.slat_condition_input_mapping,
                 )
-              
-                condition_args += (coords.cpu().numpy(),) 
+
+                condition_args += (coords.cpu().numpy(),)
                 logger.info("slat generator begin !")
 
                 slat_generator.slat_params = self.slat_params
-                start_time = time.time()
-                slat = slat_generator(
-                    latent_shape, DEVICE, *condition_args, **condition_kwargs
-                )
+                slat = slat_generator(latent_shape, DEVICE, *condition_args, **condition_kwargs)
 
-                end_time= time.time()
-                diff_time = end_time-start_time
-                logger.info(f"slat generator finish !: {diff_time:.2f}")
-                
                 slat = sp.SparseTensor(
                     coords=coords,
                     feats=slat[0],
                 ).to(DEVICE)
                 slat = slat * self.slat_std.to(DEVICE) + self.slat_mean.to(DEVICE)
-  
 
         slat_generator.inference_steps = prev_inference_steps
         return slat
@@ -894,9 +803,7 @@ class InferencePipeline:
 
         return input
 
-    def _preprocess_image_and_mask(
-        self, rgb_image, mask_image, img_mask_joint_transform
-    ):
+    def _preprocess_image_and_mask(self, rgb_image, mask_image, img_mask_joint_transform):
         for trans in img_mask_joint_transform:
             rgb_image, mask_image = trans(rgb_image, mask_image)
         return rgb_image, mask_image
@@ -907,41 +814,30 @@ class InferencePipeline:
         return output
 
     def image_to_float(self, image):
-        image = np.array(image)
-        image = image / 255
-        image = image.astype(np.float32)
-        return image
+        return np.divide(np.asarray(image), 255, dtype=np.float32)
 
-    def preprocess_image(
-        self, image: Union[Image.Image, np.ndarray], preprocessor
-    ) -> torch.Tensor:
-        if not isinstance(input, np.ndarray):
+    def preprocess_image(self, image: Union[Image.Image, np.ndarray], preprocessor) -> torch.Tensor:
+        if not isinstance(image, np.ndarray):
             image = np.array(image)
 
-        assert image.ndim == 3  
-        assert image.shape[-1] == 4  
-        assert image.dtype == np.uint8  
+        assert image.ndim == 3
+        assert image.shape[-1] == 4
+        assert image.dtype == np.uint8
 
-        rgba_image = torch.from_numpy(self.image_to_float(image)) 
-        rgba_image = rgba_image.permute(2, 0, 1).contiguous() 
+        rgba_image = torch.from_numpy(self.image_to_float(image))
+        rgba_image = rgba_image.permute(2, 0, 1).contiguous()
 
         rgb_image = rgba_image[:3]
-        rgb_image_mask = (get_mask(rgba_image, None, "ALPHA_CHANNEL") > 0).float() 
+        rgb_image_mask = (get_mask(rgba_image, None, "ALPHA_CHANNEL") > 0).float()
         processed_rgb_image, processed_mask = self._preprocess_image_and_mask(
             rgb_image, rgb_image_mask, preprocessor.img_mask_joint_transform
         )
 
-        processed_rgb_image = self._apply_transform(
-            processed_rgb_image, preprocessor.img_transform
-        )
-        processed_mask = self._apply_transform(
-            processed_mask, preprocessor.mask_transform
-        )
+        processed_rgb_image = self._apply_transform(processed_rgb_image, preprocessor.img_transform)
+        processed_mask = self._apply_transform(processed_mask, preprocessor.mask_transform)
 
         rgb_image = self._apply_transform(rgb_image, preprocessor.img_transform)
-        rgb_image_mask = self._apply_transform(
-            rgb_image_mask, preprocessor.mask_transform
-        )
+        rgb_image_mask = self._apply_transform(rgb_image_mask, preprocessor.mask_transform)
         item = {
             "mask": processed_mask[None].to(self.device),
             "image": processed_rgb_image[None].to(self.device),

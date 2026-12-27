@@ -115,7 +115,7 @@ class UpsampleBlock3d(nn.Module):
 
 class SparseStructureEncoder(nn.Module):
     """
-    Encoder for Sparse Structure (\mathcal{E}_S in the paper Sec. 3.3).
+    Encoder for Sparse Structure (\\mathcal{E}_S in the paper Sec. 3.3).
 
     Args:
         in_channels (int): Channels of the input.
@@ -225,7 +225,7 @@ class SparseStructureEncoder(nn.Module):
 
 class SparseStructureDecoder(nn.Module):
     """
-    Decoder for Sparse Structure (\mathcal{D}_S in the paper Sec. 3.3).
+    Decoder for Sparse Structure (\\mathcal{D}_S in the paper Sec. 3.3).
 
     Args:
         out_channels (int): Channels of the output.

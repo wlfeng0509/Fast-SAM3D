@@ -22,7 +22,6 @@ class SparseFeedForwardNet(nn.Module):
         return self.mlp(x)
 
 
-# This is the one being used
 class SparseTransformerBlock(nn.Module):
     """
     Sparse Transformer block (MSA + FFN).
@@ -87,7 +86,6 @@ class SparseTransformerBlock(nn.Module):
             return self._forward(x)
 
 
-# Temporarily ignore this
 class SparseTransformerCrossBlock(nn.Module):
     """
     Sparse Transformer cross-attention block (MSA + MCA + FFN).

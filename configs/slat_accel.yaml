@@ -1,0 +1,74 @@
+enabled: true
+
+step_cache:
+  enabled: true
+  # Final skipped-step predictor: reuse, naive_extrapolation, fixed_damp, erde.
+  # Damping weights the latest exact velocity; (1-damping) weights extrapolation.
+  mode: erde
+  fixed_damping: 0.5
+  # none=0, m_plus_c=m+c, h_m=h*m, h2_c=h^2*c, erde=h*m+h^2*c.
+  risk_mode: erde
+  thresh: 1.5
+  warmup: 0
+  # When step cache is enabled, a non-empty list overrides adaptive scheduling.
+  # The list is ignored when step cache is disabled, so every step is computed.
+  # Step 0 is required to seed the velocity used by subsequent skipped updates.
+  # force_compute_steps: [0, 1, 10]
+  force_compute_steps: []
+
+token_cache:
+  # Fixed compute steps must run the full token set.
+  enabled: false
+  token_ratio: 0.0
+
+sparse_attention:
+  enabled: true
+  # SRB-Attn uses Morton order. FASTSAM3D_SPARSE_KERNEL selects auto, triton or packed.
+
+  # Static fallback capacity. Dynamic selection below chooses aligned block
+  # capacities using the actual post-patch SLaT attention-token count.
+  block_size: 128
+  physical_reorder_once: true
+
+  # FFT importance is aggregated per non-overlapping Morton block.
+  block_score:
+    aggregation: rms_energy
+
+  # Each query attends to itself, two nearest spatial neighbours and
+  # one FFT-ranked global block sampled without replacement from the top eight.
+  local_blocks_per_query: 2     # best = 2
+  global_candidate_blocks: 8   # best = 8 > 5 > all
+  # rank_linear: per-layer rank-weighted random global blocks.
+  # max_linear: deterministically use the highest-scoring eligible blocks.
+  global_sampling: rank_linear
+  global_blocks_per_query: 1    # best = 1
+  random_seed: 0
+
+  dynamic_block_size:
+    enabled: true
+    target_density: 0.22
+    max_density: 0.30
+    min_block_size: 64
+    # Experimental starting value. Tune after collecting attention-token logs.
+    max_block_size: 256
+    block_alignment: 16
+    min_num_blocks: 4
+    max_num_blocks: 32
+    min_average_kv_tokens: 128
+    # This threshold uses the actual attention-token count after the 2x2 patch
+    # downsampling. Small post-patch sets use exact dense attention.
+    dense_fallback_tokens: 256
+
+  # One JSON object is appended whenever a new layout is built. Use this to
+  # calibrate max_block_size and dense_fallback_tokens on the real dataset.
+  token_stats:
+    enabled: false
+    output_path: ./outputs/slat_attention_token_stats.jsonl
+
+  # Optional one-time artifact for each newly built sparse layout. Disabled by
+  # default; when enabled, filenames use a sequence number plus timestamp.
+  block_visualization:
+    enabled: false
+    output_dir: ./outputs/slat_block_visualization
+    write_html: true
+    write_json: true

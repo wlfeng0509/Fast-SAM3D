@@ -4,6 +4,7 @@ from typing import *
 from torch.utils import _pytree
 import torch
 import torch.nn as nn
+from sam3d_objects.acceleration.taylor_ss import cache_layer_residual, predict_layer_residual
 from ..attention import MultiHeadAttention, MOTMultiHeadSelfAttention
 from ..norm import LayerNorm32
 from .blocks import FeedForwardNet
@@ -54,13 +55,11 @@ class ModulatedTransformerBlock(nn.Module):
 
     def _forward(self, x: torch.Tensor, mod: torch.Tensor) -> torch.Tensor:
         if self.share_mod:
-            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(
-                6, dim=1
-            )
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(6, dim=1)
         else:
-            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-                self.adaLN_modulation(mod).chunk(6, dim=1)
-            )
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(
+                mod
+            ).chunk(6, dim=1)
         h = self.norm1(x)
         h = h * (1 + scale_msa.unsqueeze(1)) + shift_msa.unsqueeze(1)
         h = self.attn(h)
@@ -75,9 +74,7 @@ class ModulatedTransformerBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, mod: torch.Tensor) -> torch.Tensor:
         if self.use_checkpoint:
-            return torch.utils.checkpoint.checkpoint(
-                self._forward, x, mod, use_reentrant=False
-            )
+            return torch.utils.checkpoint.checkpoint(self._forward, x, mod, use_reentrant=False)
         else:
             return self._forward(x, mod)
 
@@ -140,13 +137,11 @@ class ModulatedTransformerCrossBlock(nn.Module):
 
     def _forward(self, x: torch.Tensor, mod: torch.Tensor, context: torch.Tensor):
         if self.share_mod:
-            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(
-                6, dim=1
-            )
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(6, dim=1)
         else:
-            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-                self.adaLN_modulation(mod).chunk(6, dim=1)
-            )
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(
+                mod
+            ).chunk(6, dim=1)
         h = self.norm1(x)
         h = h * (1 + scale_msa.unsqueeze(1)) + shift_msa.unsqueeze(1)
         h = self.self_attn(h)
@@ -162,7 +157,6 @@ class ModulatedTransformerCrossBlock(nn.Module):
         x = x + h
         return x
 
-  
     def forward(self, x: torch.Tensor, mod: torch.Tensor, context: torch.Tensor):
         if self.use_checkpoint:
             return torch.utils.checkpoint.checkpoint(
@@ -171,11 +165,12 @@ class ModulatedTransformerCrossBlock(nn.Module):
         else:
             return self._forward(x, mod, context)
 
-# ⭐
+
 class MOTModulatedTransformerCrossBlock(nn.Module):
     """
     Transformer cross-attention block (MSA + MCA + FFN) with adaptive layer norm conditioning.
     """
+
     def __init__(
         self,
         channels: int,
@@ -194,12 +189,11 @@ class MOTModulatedTransformerCrossBlock(nn.Module):
         latent_names: List = None,
         freeze_shared_parameters: bool = False,
     ):
-        
-        
+
         super().__init__()
         self.use_checkpoint = use_checkpoint
         self.share_mod = share_mod
-        # print("MOTlatent_names", latent_names)
+
         self.norm1 = torch.nn.ModuleDict(
             {
                 latent_name: LayerNorm32(channels, elementwise_affine=False, eps=1e-6)
@@ -218,7 +212,7 @@ class MOTModulatedTransformerCrossBlock(nn.Module):
                 for latent_name in latent_names
             }
         )
-        # ⭐
+
         self.self_attn = MOTMultiHeadSelfAttention(
             channels,
             num_heads=num_heads,
@@ -231,7 +225,7 @@ class MOTModulatedTransformerCrossBlock(nn.Module):
             qk_rms_norm=qk_rms_norm,
             latent_names=latent_names,
         )
-        # ⭐
+
         self.cross_attn = torch.nn.ModuleDict(
             {
                 latent_name: MultiHeadAttention(
@@ -246,7 +240,7 @@ class MOTModulatedTransformerCrossBlock(nn.Module):
                 for latent_name in latent_names
             }
         )
-        # ⭐
+
         self.mlp = torch.nn.ModuleDict(
             {
                 latent_name: FeedForwardNet(
@@ -282,258 +276,238 @@ class MOTModulatedTransformerCrossBlock(nn.Module):
     def _apply_multiplication(self, h, multiplier):
         return h * multiplier.unsqueeze(1)
 
-    # This is stupid, _pytree does not support ModuleDict
-    # Fix 1: make _moduledict_to_dict automatically align with x keys
+    # Align ModuleDict keys with the active latent branches before tree_map.
+
     def _moduledict_to_dict(self, module_dict, ref_dict=None):
         if isinstance(module_dict, torch.nn.ModuleDict):
             raw_dict = {k: v for k, v in module_dict.items()}
         else:
             raw_dict = module_dict
-        
-        # If a reference dictionary x is passed, return only keys present in x
-        # This prevents tree_map from failing due to structure mismatch
+
         if ref_dict is not None and isinstance(ref_dict, dict):
             return {k: raw_dict[k] for k in ref_dict.keys() if k in raw_dict}
         return raw_dict
 
+    def _is_block_forecast(self, layerwise_runtime, block_idx: int) -> bool:
+        """Forecast only blocks after the exact shallow DiCache prefix."""
+        return bool(
+            layerwise_runtime
+            and layerwise_runtime.get("enabled", False)
+            and layerwise_runtime["current"].get("type") == "faster"
+            and block_idx is not None
+            and block_idx >= layerwise_runtime.get("probe_depth", 0)
+        )
 
-    # def _forward(self, x: torch.Tensor, mod: torch.Tensor, context: torch.Tensor):
-    #     if self.share_mod:
-    #         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(
-    #             6, dim=1
-    #         )
-    #     else:
-    #         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-    #             self.adaLN_modulation(mod).chunk(6, dim=1)
-    #         )
-    #     h = _pytree.tree_map(self._apply_module, x, self._moduledict_to_dict(self.norm1))
-    #     h = _pytree.tree_map(
-    #         partial(self._apply_msa, scale_msa=scale_msa, shift_msa=shift_msa),
-    #         h
-    #     )
-    #     h = self.self_attn(h)
-    #     h = _pytree.tree_map(
-    #         partial(self._apply_multiplication, multiplier=gate_msa),
-    #         h
-    #     )
-    #     x = _pytree.tree_map(
-    #         self._apply_add,
-    #         x,
-    #         h
-    #     )
-    #     h = _pytree.tree_map(self._apply_module, x, self._moduledict_to_dict(self.norm2))
-    #     h = _pytree.tree_map(
-    #         partial(self._apply_cross_attn, context=context),
-    #         h,
-    #         self._moduledict_to_dict(self.cross_attn),
-    #     )
-    #     x = _pytree.tree_map(
-    #         self._apply_add,
-    #         x,
-    #         h
-    #     )
-    #     h = _pytree.tree_map(self._apply_module, x, self._moduledict_to_dict(self.norm3))
-    #     h = _pytree.tree_map(
-    #         partial(self._apply_mlp, scale_mlp=scale_mlp, shift_mlp=shift_mlp),
-    #         h
-    #     )
-    #     h = _pytree.tree_map(self._apply_module, h, self._moduledict_to_dict(self.mlp))
-    #     h = _pytree.tree_map(
-    #         partial(self._apply_multiplication, multiplier=gate_mlp),
-    #         h
-    #     )
-    #     x = _pytree.tree_map(
-    #         self._apply_add,
-    #         x,
-    #         h
-    #     )
-    #     return x
+    def _forecast_block(self, x, layerwise_runtime, block_idx):
+        output = x
+        for layer_name in ("self_attn", "cross_attn", "mlp"):
+            residual = predict_layer_residual(layerwise_runtime, block_idx, layer_name)
+            output = _pytree.tree_map(self._apply_add, output, residual)
+        return output
 
-    def _forward_token_fast(self, x: Dict, mod: torch.Tensor, context: torch.Tensor):
-            # Define timer
-            t_prep = CudaTimer("1. Prep")
-            t_msa  = CudaTimer("2. MSA Block")
-            t_mca  = CudaTimer("3. MCA Block")
-            t_mlp  = CudaTimer("4. MLP Block")
+    def _forward_token_fast(
+        self,
+        x: Dict,
+        mod: torch.Tensor,
+        context: torch.Tensor,
+        layerwise_runtime=None,
+        block_idx: int = None,
+    ):
+        if self._is_block_forecast(layerwise_runtime, block_idx):
+            output = self._forecast_block(x, layerwise_runtime, block_idx)
+            return output
 
-            # ================= 1. Prep (prepare parameters) =================
-            with t_prep:
-                if self.share_mod:
-                    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(6, dim=1)
-                else:
-                    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-                        self.adaLN_modulation(mod).chunk(6, dim=1)
-                    )
-
-                # Global Unsqueeze
-                scale_msa = scale_msa.unsqueeze(1)
-                shift_msa = shift_msa.unsqueeze(1)
-                gate_msa  = gate_msa.unsqueeze(1)
-                scale_mlp = scale_mlp.unsqueeze(1)
-                shift_mlp = shift_mlp.unsqueeze(1)
-                gate_mlp  = gate_mlp.unsqueeze(1)
-
-                # Extract data
-                h_shape = x.get('shape')
-                h_rot = x.get('6drotation_normalized')
-
-            # ================= 2. MSA (Self-Attention) =================
-            with t_msa:
-                # Shape branch
-                if h_shape is not None:
-                    res_shape = h_shape
-                    h_shape = self.norm1['shape'](h_shape)
-                    # h * (1 + scale) + shift
-                    h_shape = h_shape * (1 + scale_msa) + shift_msa
-                
-                # Rot branch
-                if h_rot is not None:
-                    res_rot = h_rot
-                    h_rot = self.norm1['6drotation_normalized'](h_rot)
-                    h_rot = h_rot * (1 + scale_msa) + shift_msa
-
-                # Attention Core
-                attn_in = {}
-                if h_shape is not None: attn_in['shape'] = h_shape
-                if h_rot is not None: attn_in['6drotation_normalized'] = h_rot
-                
-                # This is the actual heavy computation
-                attn_out = self.self_attn(attn_in)
-                
-                # Residual + Gate (fusion computation)
-                if h_shape is not None:
-                    h_shape = attn_out['shape']
-                    h_shape = torch.addcmul(res_shape, h_shape, gate_msa)
-                if h_rot is not None:
-                    h_rot = attn_out['6drotation_normalized']
-                    h_rot = torch.addcmul(res_rot, h_rot, gate_msa)
-
-            # ================= 3. MCA (Cross-Attention) =================
-            with t_mca:
-                # Shape
-                if h_shape is not None:
-                    res_shape = h_shape
-                    h_shape = self.norm2['shape'](h_shape)
-                    h_shape = self.cross_attn['shape'](h_shape, context)
-                    h_shape = res_shape + h_shape
-                # Rot
-                if h_rot is not None:
-                    res_rot = h_rot
-                    h_rot = self.norm2['6drotation_normalized'](h_rot)
-                    h_rot = self.cross_attn['6drotation_normalized'](h_rot, context)
-                    h_rot = res_rot + h_rot
-
-            # ================= 4. MLP (Feed Forward) =================
-            with t_mlp:
-                # Shape
-                if h_shape is not None:
-                    res_shape = h_shape
-                    h_shape = self.norm3['shape'](h_shape)
-                    h_shape = h_shape * (1 + scale_mlp) + shift_mlp
-                    h_shape = self.mlp['shape'](h_shape)
-                    h_shape = torch.addcmul(res_shape, h_shape, gate_mlp)
-                # Rot
-                if h_rot is not None:
-                    res_rot = h_rot
-                    h_rot = self.norm3['6drotation_normalized'](h_rot)
-                    h_rot = h_rot * (1 + scale_mlp) + shift_mlp
-                    h_rot = self.mlp['6drotation_normalized'](h_rot)
-                    h_rot = torch.addcmul(res_rot, h_rot, gate_mlp)
-
-            # ================= Print report (for debugging) =================
-            # Note: report() triggers synchronize, which slightly slows the overall pipeline
-            # Comment out printing for formal training
-            # print(f"[FastPath] Prep: {t_prep.report():.3f} | MSA: {t_msa.report():.3f} | MCA: {t_mca.report():.3f} | MLP: {t_mlp.report():.3f} | Total: {t_prep.report()+t_msa.report()+t_mca.report()+t_mlp.report():.3f} ms")
-
-            # Return
-            out = {}
-            if h_shape is not None: out['shape'] = h_shape
-            if h_rot is not None: out['6drotation_normalized'] = h_rot
-            return out
-
-
-    # Original generic _forward (fixed the error)
-    def _forward(self, x: Dict, mod: torch.Tensor, context: torch.Tensor):
-        # ... (AdaLN chunk code is the same as above) ...
         if self.share_mod:
             shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(6, dim=1)
         else:
-            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-                self.adaLN_modulation(mod).chunk(6, dim=1)
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(
+                mod
+            ).chunk(6, dim=1)
+
+        # Global Unsqueeze
+        scale_msa = scale_msa.unsqueeze(1)
+        shift_msa = shift_msa.unsqueeze(1)
+        gate_msa = gate_msa.unsqueeze(1)
+        scale_mlp = scale_mlp.unsqueeze(1)
+        shift_mlp = shift_mlp.unsqueeze(1)
+        gate_mlp = gate_mlp.unsqueeze(1)
+
+        h_shape = x.get("shape")
+        h_rot = x.get("6drotation_normalized")
+
+        # ================= 2. MSA (Self-Attention) =================
+
+        if h_shape is not None:
+            res_shape = h_shape
+            h_shape = self.norm1["shape"](h_shape)
+            # h * (1 + scale) + shift
+            h_shape = h_shape * (1 + scale_msa) + shift_msa
+
+        if h_rot is not None:
+            res_rot = h_rot
+            h_rot = self.norm1["6drotation_normalized"](h_rot)
+            h_rot = h_rot * (1 + scale_msa) + shift_msa
+
+        # Attention Core
+        attn_in = {}
+        if h_shape is not None:
+            attn_in["shape"] = h_shape
+        if h_rot is not None:
+            attn_in["6drotation_normalized"] = h_rot
+
+        attn_out = self.self_attn(attn_in)
+
+        if h_shape is not None:
+            h_shape = attn_out["shape"]
+            h_shape = torch.addcmul(res_shape, h_shape, gate_msa)
+        if h_rot is not None:
+            h_rot = attn_out["6drotation_normalized"]
+            h_rot = torch.addcmul(res_rot, h_rot, gate_msa)
+        if layerwise_runtime is not None:
+            cache_layer_residual(
+                layerwise_runtime,
+                block_idx,
+                "self_attn",
+                {
+                    **({"shape": h_shape - res_shape} if h_shape is not None else {}),
+                    **({"6drotation_normalized": h_rot - res_rot} if h_rot is not None else {}),
+                },
             )
 
-        # Key change: pass x as a reference and filter norm1 keys
-        h = _pytree.tree_map(self._apply_module, x, self._moduledict_to_dict(self.norm1, ref_dict=x))
-        
+        # ================= 3. MCA (Cross-Attention) =================
+        # Shape
+        if h_shape is not None:
+            res_shape = h_shape
+            h_shape = self.norm2["shape"](h_shape)
+            h_shape = self.cross_attn["shape"](h_shape, context)
+            h_shape = res_shape + h_shape
+        # Rot
+        if h_rot is not None:
+            res_rot = h_rot
+            h_rot = self.norm2["6drotation_normalized"](h_rot)
+            h_rot = self.cross_attn["6drotation_normalized"](h_rot, context)
+            h_rot = res_rot + h_rot
+        if layerwise_runtime is not None:
+            cache_layer_residual(
+                layerwise_runtime,
+                block_idx,
+                "cross_attn",
+                {
+                    **({"shape": h_shape - res_shape} if h_shape is not None else {}),
+                    **({"6drotation_normalized": h_rot - res_rot} if h_rot is not None else {}),
+                },
+            )
+
+        # ================= 4. MLP (Feed Forward) =================
+        # Shape
+        if h_shape is not None:
+            res_shape = h_shape
+            h_shape = self.norm3["shape"](h_shape)
+            h_shape = h_shape * (1 + scale_mlp) + shift_mlp
+            h_shape = self.mlp["shape"](h_shape)
+            h_shape = torch.addcmul(res_shape, h_shape, gate_mlp)
+        # Rot
+        if h_rot is not None:
+            res_rot = h_rot
+            h_rot = self.norm3["6drotation_normalized"](h_rot)
+            h_rot = h_rot * (1 + scale_mlp) + shift_mlp
+            h_rot = self.mlp["6drotation_normalized"](h_rot)
+            h_rot = torch.addcmul(res_rot, h_rot, gate_mlp)
+        if layerwise_runtime is not None:
+            cache_layer_residual(
+                layerwise_runtime,
+                block_idx,
+                "mlp",
+                {
+                    **({"shape": h_shape - res_shape} if h_shape is not None else {}),
+                    **({"6drotation_normalized": h_rot - res_rot} if h_rot is not None else {}),
+                },
+            )
+
+        out = {}
+        if h_shape is not None:
+            out["shape"] = h_shape
+        if h_rot is not None:
+            out["6drotation_normalized"] = h_rot
+        return out
+
+    def _forward(
+        self,
+        x: Dict,
+        mod: torch.Tensor,
+        context: torch.Tensor,
+        layerwise_runtime=None,
+        block_idx: int = None,
+    ):
+
+        if self.share_mod:
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(6, dim=1)
+        else:
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(
+                mod
+            ).chunk(6, dim=1)
+
+        if self._is_block_forecast(layerwise_runtime, block_idx):
+            output = self._forecast_block(x, layerwise_runtime, block_idx)
+            return output
+
         h = _pytree.tree_map(
-            partial(self._apply_msa, scale_msa=scale_msa, shift_msa=shift_msa),
-            h
+            self._apply_module, x, self._moduledict_to_dict(self.norm1, ref_dict=x)
         )
+
+        h = _pytree.tree_map(partial(self._apply_msa, scale_msa=scale_msa, shift_msa=shift_msa), h)
         h = self.self_attn(h)
-        h = _pytree.tree_map(
-            partial(self._apply_multiplication, multiplier=gate_msa),
-            h
-        )
+        h = _pytree.tree_map(partial(self._apply_multiplication, multiplier=gate_msa), h)
+        if layerwise_runtime is not None:
+            cache_layer_residual(layerwise_runtime, block_idx, "self_attn", h)
         x = _pytree.tree_map(self._apply_add, x, h)
-        
+
         # MCA
-        # Key change: pass h or x as a reference
-        h = _pytree.tree_map(self._apply_module, x, self._moduledict_to_dict(self.norm2, ref_dict=x))
+
+        h = _pytree.tree_map(
+            self._apply_module, x, self._moduledict_to_dict(self.norm2, ref_dict=x)
+        )
         h = _pytree.tree_map(
             partial(self._apply_cross_attn, context=context),
             h,
             self._moduledict_to_dict(self.cross_attn, ref_dict=h),
         )
+        if layerwise_runtime is not None:
+            cache_layer_residual(layerwise_runtime, block_idx, "cross_attn", h)
         x = _pytree.tree_map(self._apply_add, x, h)
 
         # MLP
-        # Key change: pass x as a reference
-        h = _pytree.tree_map(self._apply_module, x, self._moduledict_to_dict(self.norm3, ref_dict=x))
+
         h = _pytree.tree_map(
-            partial(self._apply_mlp, scale_mlp=scale_mlp, shift_mlp=shift_mlp),
-            h
+            self._apply_module, x, self._moduledict_to_dict(self.norm3, ref_dict=x)
         )
+        h = _pytree.tree_map(partial(self._apply_mlp, scale_mlp=scale_mlp, shift_mlp=shift_mlp), h)
         h = _pytree.tree_map(self._apply_module, h, self._moduledict_to_dict(self.mlp, ref_dict=h))
-        h = _pytree.tree_map(
-            partial(self._apply_multiplication, multiplier=gate_mlp),
-            h
-        )
+        h = _pytree.tree_map(partial(self._apply_multiplication, multiplier=gate_mlp), h)
+        if layerwise_runtime is not None:
+            cache_layer_residual(layerwise_runtime, block_idx, "mlp", h)
         x = _pytree.tree_map(self._apply_add, x, h)
         return x
-    
 
+    def forward(
+        self,
+        x: Dict,
+        mod: torch.Tensor,
+        context: torch.Tensor,
+        layerwise_runtime=None,
+        block_idx: int = None,
+    ):
+        # Token pruning mode can pass a small key subset, so use the fast path.
 
+        if not self.use_checkpoint and isinstance(x, dict) and len(x) <= 2:
 
-    def forward(self, x: Dict, mod: torch.Tensor, context: torch.Tensor):
-            # Token pruning mode can pass a small key subset, so use the fast path.
-            # The condition here is looser: use the fast path as long as it is a dictionary with fewer than 3 keys
-            if not self.use_checkpoint and isinstance(x, dict) and len(x) <= 2:
-                # Ensure only shape or rot enters the fast path to prevent other keys from failing
-                valid_keys = {'shape', '6drotation_normalized'}
-                if all(k in valid_keys for k in x.keys()):
-                    return self._forward_token_fast(x, mod, context)
+            valid_keys = {"shape", "6drotation_normalized"}
+            if all(k in valid_keys for k in x.keys()):
+                return self._forward_token_fast(x, mod, context, layerwise_runtime, block_idx)
 
-            # Fallback: use the fixed generic path
-            if self.use_checkpoint:
-                return torch.utils.checkpoint.checkpoint(
-                    self._forward, x, mod, context, use_reentrant=False
-                )
-            else:
-                return self._forward(x, mod, context)
-
-class CudaTimer:
-    def __init__(self, name):
-        self.name = name
-        self.start = torch.cuda.Event(enable_timing=True)
-        self.end = torch.cuda.Event(enable_timing=True)
-
-    def __enter__(self):
-        self.start.record()
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.end.record()
-        
-    def report(self):
-        torch.cuda.synchronize() # Force synchronization to ensure accurate timing
-        return self.start.elapsed_time(self.end)
+        if self.use_checkpoint:
+            return torch.utils.checkpoint.checkpoint(
+                self._forward, x, mod, context, layerwise_runtime, block_idx, use_reentrant=False
+            )
+        else:
+            return self._forward(x, mod, context, layerwise_runtime, block_idx)

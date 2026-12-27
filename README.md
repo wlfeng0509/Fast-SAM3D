@@ -1,365 +1,231 @@
-<h1 align="center">🚀 Fast-SAM3D: 3Dfy Anything in Images but Faster</h1>
+<h1 align="center">🚀 Fast-SAM3Dv2</h1>
+
+<p align="center"><strong>3Dfy Anything in Images Faster with High-Fidelity Reconstruction</strong></p>
 
 <p align="center">
-  <a href="https://arxiv.org/abs/2602.05293">
-    <img src="https://img.shields.io/badge/arXiv-Paper-red?style=flat-square" alt="Paper"/>
-  </a>
-  <a href="https://github.com/wlfeng0509/Fast-SAM3D">
-    <img src="https://img.shields.io/badge/GitHub-Code-blue?style=flat-square&logo=github" alt="Code"/>
-  </a>
+  <a href="https://arxiv.org/abs/2612.25956"><img src="https://img.shields.io/badge/arXiv-2612.25956-B31B1B?style=flat-square" alt="arXiv 2612.25956"></a>
+  <a href="https://arxiv.org/pdf/2612.25956"><img src="https://img.shields.io/badge/Paper-PDF-2456A6?style=flat-square" alt="Read the paper"></a>
+  <a href="https://github.com/wlfeng0509/Fast-SAM3D/tree/main"><img src="https://img.shields.io/badge/ICML_2026-Fast--SAM3D-08776D?style=flat-square" alt="Fast-SAM3D at ICML 2026"></a>
 </p>
-
-
-
-
-<div align="center">
-Weilun Feng <sup>*</sup> ,Mingqiang Wu<sup>*</sup>, Zhiliang Chen, Chuanguang Yang<sup>✉</sup>, Haotong Qin, Yuqi Li, Xiaokun Liu, Guoxin Fan, Zhulin An<sup>✉</sup>, Libo Huang, Yulun Zhang, Michele Magno, Yongjun Xu
-
-
-</div>
-
-<sup>*</sup>Equal Contribution  <sup>✉</sup>Corresponding Author
-
-Institute of Computing Technology, Chinese Academy of Sciences,
-University of Chinese Academy of Sciences,
-China University of Mining and Technology,
-ETH Zürich,
-Shanghai Jiao Tong University
-
-</div>
-
----
 
 <p align="center">
-  <img src="assets/teaser.png" width="95%" alt="Fast-SAM3D Teaser"/>
+  Mingqiang Wu, Chuanguang Yang<sup>✉</sup>, Weilun Feng, Zhiliang Chen, Yuqi Li, Guoxin Fan, Jitao Lu,<br>
+  Zhulin An, Libo Huang, Boyu Diao, Fei Wang, Yingli Tian, Tingwen Huang, Yongjun Xu
 </p>
-<p align="center">
-  <strong>Fast-SAM3D accelerates SAM3D by up to 2.67× while maintaining geometric fidelity and semantic consistency.</strong>
-</p>
-
 
 <p align="center">
-  <img src="assets/Fast-TRELLIS-teaser.png" width="80%" alt="Fast-SAM3D Teaser"/>
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#method">Method</a> ·
+  <a href="#results">Results</a> ·
+  <a href="#demo">Gradio demo</a> ·
+  <a href="#citation">Citation</a>
 </p>
+
 <p align="center">
-  <strong>[26/05/23]Fast-TRELLIS transfers the inference-time acceleration design of Fast-SAM3D to TRELLIS for efficient structured 3D generation.</strong>
+  <a href="assets/fast-sam3dv2.png"><img src="assets/fast-sam3dv2.png" width="100%" alt="A toy scene reconstructed from a single image by SAM3D and Fast-SAM3Dv2. The paper reports 3.08× object speedup and 2.11× scene speedup."></a>
 </p>
 
+**Fast-SAM3Dv2** accelerates [SAM 3D Objects](https://github.com/facebookresearch/sam-3d-objects) without retraining. Given one image and one or more object masks, it reconstructs individual 3D assets or a scene with the objects in a shared coordinate frame.
 
----
-
-## 💡 TL;DR
-
-**Fast-SAM3D** is a **training-free acceleration framework** for single-view 3D reconstruction that delivers **up to 2.67× speedup** with negligible quality loss. Our approach dynamically aligns computation with instantaneous generation complexity through three heterogeneity-aware mechanisms.
-
----
-
-## 📋 Table of Contents
-
-1. [News](#news)
-2. [Highlights](#highlights)
-3. [Method Overview](#method-overview)
-4. [Installation](#installation)
-5. [Usage](#usage)
-6. [Results](#results)
-7. [Citation](#citation)
-8. [Acknowledgements](#acknowledgements)
-
----
+On Toys4K, Fast-SAM3Dv2 reaches **91.50 F1@0.05** compared with **91.52** for SAM3D. The paper reports **3.08×** faster single-object generation and **2.11×** faster scene generation. The images above come from [Figure 10](https://arxiv.org/pdf/2612.25956#page=12). The timings are benchmark averages from [Table II](https://arxiv.org/pdf/2612.25956#page=10).
 
 ## 📰 News
-- **[2026.05.23]**  🎉🎉🎉**Fast-TRELLIS** :the implementation of Fast-SAM3D in TRELLIS released. You can switch to the [`Fast-TRELLIS` branch](https://github.com/wlfeng0509/Fast-SAM3D/tree/Fast-TRELLIS) or [click here](https://github.com/mingqiangWu/Fast-TRELLIS).
-- **[2026.05.22]**  A Gradio-based user demo is now available
-- **[2026.05.01]** 🎉 Accepted by ICML 2026.
-- **[2026.03.25]**  Fixed the bug where mesh merging was not enabled properly.
-- **[2026.03.11]**  Code optimized and some known bugs fixed
-- **[2026.02.05]** 🎉 Paper and code released! Check out our [paper](https://arxiv.org/abs/2602.05293).
 
----
+- **[2026.12.16]** Our [Fast-SAM3Dv2 preprint](https://arxiv.org/abs/2612.25956) is available on arXiv. This branch contains the SAM3D implementation. See [`main`](https://github.com/wlfeng0509/Fast-SAM3D/tree/main) for the original ICML 2026 release.
 
-## 🌟 Highlights
+<a id="quick-start"></a>
+## 🚀 Quick start
 
-1. **🚀 Training-Free Acceleration**: Achieves **2.67× speedup** for single-object generation and **2.01× for scene generation** without any model retraining.
+### 1. Set up the environment
 
-2. **🎯 Heterogeneity-Aware Design**: Addresses multi-level heterogeneity in 3D generation pipelines: kinematic distinctiveness, intrinsic sparsity, and spectral variance.
-
-3. **🔧 Plug-and-Play Modules**: Three seamless integration modules:
-   - **Modality-Aware Step Caching**: Decouples shape evolution from sensitive layout updates
-   - **Joint Spatiotemporal Token Carving**: Concentrates refinement on high-entropy regions
-   - **Spectral-Aware Token Aggregation**: Adapts decoding resolution to geometric complexity
-
-4. **✨ Quality Preservation**: Maintains or even exceeds original model's geometric fidelity (F-Score: 92.59 vs. 92.34).
-
----
-
-## 🔍 Method Overview
-
-<p align="center">
-  <img src="assets/pipeline.png" width="95%" alt="Fast-SAM3D Pipeline"/>
-</p>
-<p align="center">
-  <strong>Overview of Fast-SAM3D.</strong> Our approach integrates three heterogeneity-aware modules: (1) Modality-Aware Step Caching for decoupling structural evolution from layout updates; (2) Joint Spatiotemporal Token Carving for eliminating redundancy; (3) Spectral-Aware Token Aggregation for adaptive decoding resolution.
-</p>
-
-
-### Stage 1: Modality-Aware Step Caching
-
-The Sparse Structure Generator exhibits **modality heterogeneity**: shape tokens evolve smoothly while layout tokens are volatile. We propose:
-
-- **Linear Extrapolation** for shape tokens using finite-difference prediction
-- **Momentum-Anchored Smoothing** for layout tokens to suppress high-frequency jitter
-
-### Stage 2: Joint Spatiotemporal Token Carving
-
-The SLaT Generator shows **intrinsic refinement sparsity**: updates concentrate on high-entropy regions. We design:
-
-- **Unified Saliency Potential** combining temporal dynamics (magnitude & abruptness) and spatial frequency
-- **Dynamic Adaptive Step Caching** with curvature-aware trajectory approximation
-
-### Stage 3: Spectral-Aware Token Aggregation
-
-The Mesh Decoder processes dense token sequences. We introduce:
-
-- **Spectral Complexity Analysis** using High-Frequency Energy Ratio (HFER)
-- **Instance-Adaptive Aggregation** with aggressive compression for simple shapes and detail preservation for complex geometries
-
----
-
-## 🛠️ Installation
-
-### Requirements
-
-- Python >= 3.9
-- PyTorch >= 2.0
-- CUDA >= 11.8
-- SAM3D dependencies
-
-### Setup FastSAM3D Environment
-
-If you already have the official SAM3D environment, you can directly reuse it,below is the official environment configuration for Fast-SAM3D.
-
-```
-# create fastsam3d environment
-mamba env create -f environments/default.yml
-mamba activate fastsam3d
-
-# for pytorch/cuda dependencies
-export PIP_EXTRA_INDEX_URL="https://pypi.ngc.nvidia.com https://download.pytorch.org/whl/cu121"
-
-# install fastsam3d and core dependencies
-pip install -e '.[dev]'
-pip install -e '.[p3d]' # pytorch3d dependency on pytorch is broken, this 2-step approach solves it
-
-# for inference
-export PIP_FIND_LINKS="https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.5.1_cu121.html"
-pip install -e '.[inference]'
-
-# patch things that aren't yet in official pip packages
-./patching/hydra # https://github.com/facebookresearch/hydra/pull/2863
-```
-
-If you encounter some difficulties during installation, please refer to the more detailed [/doc/Setup.md](https://github.com/wlfeng0509/Fast-SAM3D/blob/main/doc/Setup.md) documentation.
-
-### Getting Checkpoints
-
-**From HuggingFace**
-
-⚠️ Before using FastSAM 3D , please request access to the checkpoints on the SAM 3D Objects
-Hugging Face [repo](https://huggingface.co/facebook/sam-3d-objects). Once accepted, you
-need to be authenticated to download the checkpoints. You can do this by running
-the following [steps](https://huggingface.co/docs/huggingface_hub/en/quick-start#authentication)
-(e.g. `hf auth login` after generating an access token).
-
-⚠️ SAM 3D Objects is available via HuggingFace globally, **except** in comprehensively sanctioned jurisdictions.
-Sanctioned jurisdiction will result in requests being **rejected**.
+Start with the [SAM 3D Objects setup guide](https://github.com/facebookresearch/sam-3d-objects/blob/main/doc/setup.md) for Linux and CUDA. If you already have a working environment with PyTorch3D, MoGe and utils3d, reuse it. Run the commands below from the directory where you want to keep this checkout.
 
 ```bash
-pip install 'huggingface-hub[cli]<1.0'
-TAG=hf
-hf download \
-  --repo-type model \
-  --local-dir checkpoints/${TAG}-download \
-  --max-workers 1 \
-  facebook/sam-3d-objects
-mv checkpoints/${TAG}-download/checkpoints checkpoints/${TAG}
-rm -rf checkpoints/${TAG}-download
+git clone --branch Fast-SAM3Dv2 --single-branch \
+  https://github.com/wlfeng0509/Fast-SAM3D.git Fast-SAM3Dv2
+cd Fast-SAM3Dv2
+conda activate sam3d-objects
 ```
 
-**Moge**
+The tested environment uses Python 3.11, PyTorch 2.5.1 with CUDA 12.1, torchvision 0.20.1, Triton 3.1, FlashAttention 2.8.3, spconv 2.3.8 and gsplat 1.5.3. See [requirements.txt](requirements.txt) for the Python dependencies. If you need these packages, run `python -m pip install -r requirements.txt` in the prepared environment. Match CUDA extensions to your PyTorch build.
 
-Moge model download link: https://huggingface.co/Ruicheng/moge-vitl
+### 2. Point to the original checkpoints
 
-Modify the weight path of `depth_model` in `pipeline.yaml`.
-
----
-
-## 🚀 Usage
-
-### Quick Start
+Request access to [SAM 3D Objects on Hugging Face](https://huggingface.co/facebook/sam-3d-objects) and follow the [upstream download instructions](https://github.com/facebookresearch/sam-3d-objects/blob/main/doc/setup.md#2-getting-checkpoints). Reuse an existing model directory by setting the paths below.
 
 ```bash
-cd Fast-SAM3D
-# Object Generation
-bash infer.sh
-# Scene Generation
-bash infer_scene.sh
+export FASTSAM3D_CHECKPOINTS=/path/to/checkpoints
+export FASTSAM3D_DINO_REPO=/path/to/dinov2
 ```
 
-### Acceleration Options
+```text
+checkpoints/
+├── hf/
+│   ├── pipeline.yaml
+│   ├── ss_generator.yaml
+│   ├── slat_generator.yaml
+│   └── ... other configs and weights referenced by pipeline.yaml
+└── moge-vitl/
+    └── model.pt
+```
+
+- The [DINOv2 checkout](https://github.com/facebookresearch/dinov2) must contain `hubconf.py`. You can omit `FASTSAM3D_DINO_REPO` if it is already under `$TORCH_HOME/hub/facebookresearch_dinov2_main`. The CLI defaults `TORCH_HOME` to `$FASTSAM3D_CHECKPOINTS/torch-cache`.
+- A local [MoGe](https://huggingface.co/Ruicheng/moge-vitl) checkpoint at `moge-vitl/model.pt` overrides the depth model path in the pipeline.
+- If the accelerated generator YAML files are absent, the [configuration loader](sam3d_objects/pipeline/runtime.py) derives them in memory from the original files. This leaves the original generator YAML files unchanged.
+
+### 3. Generate a single object
+
+Place an RGB image and a matching grayscale mask in `sample/`. Use white pixels for the foreground and black for the background. To try the example from the original repository, [download the image and mask](https://github.com/wlfeng0509/Fast-SAM3D/tree/main/notebook/images/shutterstock_stylish_kidsroom_1640806567) and use `--mask_index 14` for `14.png`.
+
+```text
+sample/
+├── image.png
+├── 0.png      # First object
+└── 1.png      # Optional second object
+```
 
 ```bash
-# Customize acceleration strength
-python infer.py \
-    --image_path examples/image.png \
-    --mask_index 1 \
-    --output_dir /data/wmq/Fast-SAM3D/Look \
-    --ss_cache_stride 3 \
-    --ss_warmup 2 \
-    --ss_order 1 \
-    --ss_momentum_beta 0.5 \
-    --slat_thresh 1.5 \
-    --slat_warmup 3 \
-    --slat_carving_ratio 0.1 \
-    --mesh_spectral_threshold_low 0.5 \
-    --mesh_spectral_threshold_high 0.7 \
-    --enable_acceleration
+CUDA_VISIBLE_DEVICES=0 bash infer.sh \
+  --image_path sample/image.png --mask_index 0 \
+  --seed 42 --output_dir outputs/single
 ```
 
-### Scene Generation
+[Single-object inference](notebook/infer.py) writes a colored mesh to `splat-faster-0.glb` and an RGB point cloud to `splat-faster-0.ply`. The PLY contains the Gaussian centers and their colors.
+
+### 4. Generate a multi-object scene
+
+Use one mask per object from the **same image**. Number masks consecutively from `0.png`. The loader stops at the first missing index.
 
 ```bash
-python infer_scene.py\
-    --image_dir  examples_dir \
-    --output_dir /data/wmq/Fast-SAM3D/Look-scene \
-    --ss_cache_stride 3 \
-    --ss_warmup 2 \
-    --ss_order 1 \
-    --ss_momentum_beta 0.5 \
-    --slat_thresh 1.5 \
-    --slat_warmup 3 \
-    --slat_carving_ratio 0.1 \
-    --mesh_spectral_threshold_low 0.5 \
-    --mesh_spectral_threshold_high 0.7 \
-    --enable_acceleration
+CUDA_VISIBLE_DEVICES=0 bash infer_scene.sh \
+  --image_dir sample --output_dir outputs/scene \
+  --objects_dir outputs/objects
 ```
 
-### Image Directory
+[Scene inference](notebook/infer_scene.py) exports a merged point cloud and an orbit preview. The optional `--objects_dir` saves each mesh separately. MP4 export requires FFmpeg.
 
-At least one RGB image and a mask are required
+<a id="demo"></a>
+### 🖥️ Gradio demo
 
+```bash
+python -m pip install -r requirements.inference.txt
+CUDA_VISIBLE_DEVICES=0 bash demo.sh
 ```
-├── example/
-│   ├── image.png	#RGB_image
-│   ├── 0.png  		#RGB_mask_1
-│   └── 1.png		#RGB_mask_2
-```
 
----
+Open [127.0.0.1:7864](http://127.0.0.1:7864) and choose **Single Object** or **Multi-Object Scene**. The [demo](gradio_demo.py) stores each run under `demo_outputs/`. Use `GRADIO_SERVER_PORT` to change the port. Set `FASTSAM3D_EXAMPLES` to a directory of scenes to preload an example.
 
-## 🍔 User demo
-
-A user demo system, implemented with **Gradio**, is now live and available on GitHub. You can quickly launch it locally by running:
-
-```
- python gradio_demo.py
-```
+<a id="method"></a>
+## 🔍 Method
 
 <p align="center">
-  <img src="assets/demo.png" width="95%" alt="Fast-SAM3D Pipeline"/>
-</p>
-<p align="center">
+  <a href="assets/overview.png"><img src="assets/overview.png" width="100%" alt="Fast-SAM3Dv2 pipeline showing occupancy feedback to the sparse structure generator, damped predictions in both stages and spectral routing in the sparse latent generator."></a>
 </p>
 
+The sparse structure generator (SSG) predicts the coarse geometry and pose. The sparse latent generator (SLaT) refines the occupied regions before the decoders produce the final asset. [Figure 1](https://arxiv.org/pdf/2612.25956#page=4) shows where each of the three mechanisms acts.
+
+### When can we reuse a cached state?
+
+**Temporal-Structural Sensitivity-Aware Cache (TS-Cache)** tracks how features change in a shallow SSG block. On full steps, it also checks how much the decoded occupancy has changed. When the coarse shape is still evolving, that feedback makes the scheduler refresh the cache sooner. [SSG scheduler](sam3d_objects/model/backbone/generator/shortcut/model.py) · [SS configuration](configs/ss_accel.yaml)
+
+### How far should we extrapolate?
+
+**Evolution-Risk-Aware Damped Extrapolation (ERDE)** measures variation, curvature and the distance to the last full step. A sharp turn or a longer prediction horizon reduces the weight of the extrapolated update. SSG predicts hidden residuals and SLaT predicts velocity. [Damping rule](sam3d_objects/model/backbone/generator/damping.py) · [SLaT solver](sam3d_objects/model/backbone/generator/flow_matching/solver.py)
+
+### Which regions should attend to each other?
+
+**Spectral-Rank Block-Sparse Attention (SRB-Attn)** ranks spatial blocks using the high-frequency content of the coarse structure. Each query block keeps its own tokens and two nearby blocks, then samples one global block by spectral rank. The global connection can change across layers. All tokens remain available for refinement.
+
+<p align="center">
+  <a href="assets/spectral-routing.png"><img src="assets/spectral-routing.png" width="70%" alt="A toy cat and a table, their high-frequency energy maps and the block sampling probabilities used by SRB-Attn."></a>
+</p>
+
+[Figure 8](https://arxiv.org/pdf/2612.25956#page=8) illustrates how local spectral energy translates into block selection probabilities. See the [spectral scores](sam3d_objects/acceleration/spectrum_3d.py), [routing layout](sam3d_objects/model/backbone/tdfy_dit/modules/sparse/attention/block_sparse/layout.py) and [Triton kernels](sam3d_objects/model/backbone/tdfy_dit/modules/sparse/attention/block_sparse/_triton.py).
+
+<a id="results"></a>
 ## 📊 Results
 
-### Quantitative Comparison
+### SAM3D inference time and computation
 
-| Method         | Visual ↑  |   CD ↓    | F1@0.05 ↑ |  vIoU ↑   | 3D-IoU ↑  | Scene Time ↓ |  Speed ↑  |
-| :------------- | :-------: | :-------: | :-------: | :-------: | :-------: | :----------: | :-------: |
-| SAM3D          |   0.369   |   0.022   |   92.34   |   0.543   |   0.403   |    462.3s    |   1.00×   |
-| Random Drop    |   0.264   |   0.030   |   83.52   |   0.327   |   0.094   |    402.2s    |   1.15×   |
-| Uniform Merge  |   0.329   |   0.023   |   91.48   |   0.540   |   0.367   |    366.8s    |   1.26×   |
-| Fast3Dcache    |   0.348   |   0.022   |   91.31   |   0.505   |   0.051   |    443.3s    |   1.04×   |
-| TaylorSeer     |   0.344   |   0.028   |   90.95   |   0.504   |   0.374   |    265.6s    |   1.74×   |
-| EasyCache      |   0.342   |   0.028   |   87.06   |   0.432   |   0.186   |    244.9s    |   1.89×   |
-| **Fast-SAM3D** | **0.350** | **0.022** | **92.59** | **0.552** | **0.375** |  **229.7s**  | **2.01×** |
+All values in both tables below come from [Table II of Fast-SAM3Dv2](https://arxiv.org/pdf/2612.25956#page=10). Both speedup columns use the original SAM3D as the baseline.
 
-### Speedup Analysis
+| Method | Object time ↓ | Speedup ↑ | Scene time ↓ | Speedup ↑ | FLOPs (T) ↓ |
+|:--|--:|--:|--:|--:|--:|
+| SAM3D | 31.04 s | 1.00× | 462.3 s | 1.00× | 639.99 |
+| Fast-SAM3D | 11.60 s | 2.67× | 229.7 s | 2.01× | 201.78 |
+| **Fast-SAM3Dv2** | **10.10 s** | **3.08×** | **218.8 s** | **2.11×** | **187.92** |
+
+### Reconstruction quality
+
+The paper evaluates visual alignment on ISO3D, object geometry on Toys4K and scene layout on SA-3DAO.
+
+| Method | Uni3D ↑ | CD ↓ | F1@0.05 ↑ | vIoU ↑ | 3D-IoU ↑ | ICP-rot ↓ | ADD-S@0.1 ↑ |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| SAM3D | **0.369** | **0.022** | **91.52** | 0.531 | 0.396 | 16.73 | **0.688** |
+| Fast-SAM3D | 0.342 | **0.022** | 91.06 | 0.535 | 0.375 | 15.47 | 0.657 |
+| **Fast-SAM3Dv2** | 0.358 | **0.022** | 91.50 | **0.544** | **0.397** | **15.11** | 0.668 |
+
+### Qualitative comparison
 
 <p align="center">
-  <img src="assets/speedup.png" width="80%" alt="Speedup Analysis"/>
+  <a href="assets/comparison.png"><img src="assets/comparison.png" width="100%" alt="Figure 10 compares SAM3D, Fast-SAM3Dv2, Fast-SAM3D, DiCache, Fast3Dcache and TaylorSeer on the full toy scene and five objects."></a>
 </p>
 
+[Figure 10](https://arxiv.org/pdf/2612.25956#page=12) shows the full scene above five individual reconstructions. Look at the edges of the drawers, the gap between the cat's paws and the ladder on the fire truck.
 
-### Qualitative Comparison
+<details>
+<summary><strong>Configuration, paper settings and profiling</strong></summary>
 
-<p align="center">
-  <img src="assets/comparison.png" width="95%" alt="Qualitative Comparison"/>
-</p>
-<p align="center">
-  Fast-SAM3D produces results perceptually indistinguishable from SAM3D while generic strategies suffer from structural collapse (Random Drop) or semantic drift (TaylorSeer).
-</p>
+The paper uses 25 denoising steps and two warm-up steps in both stages, a block size of 128 after SLaT downsampling and five seeds unless otherwise specified. See [Section V-A](https://arxiv.org/pdf/2612.25956#page=9). The released inference defaults use adaptive block sizing and separate warm-up settings. To match the paper's schedule, set `dicache_warmup: 2` in [ss_accel.yaml](configs/ss_accel.yaml), then set `step_cache.warmup: 2`, `sparse_attention.block_size: 128` and `sparse_attention.dynamic_block_size.enabled: false` in [slat_accel.yaml](configs/slat_accel.yaml).
 
-</p>
+The shell launchers enable all three acceleration modules. Direct Python invocations read the YAML defaults, where [mesh aggregation](configs/mesh_accel.yaml) is opt-in. Explicit `--disable_ss_faster`, `--disable_slat_token` and `--disable_mesh_aggregation` take precedence.
 
----
+| Option | Behavior |
+|:--|:--|
+| `FASTSAM3D_SPARSE_KERNEL=auto` | Select the indexed Triton kernel when supported and fall back to packed attention. |
+| `FASTSAM3D_SPARSE_KERNEL=triton` | Require Triton on sparse layers. Use SM80 or newer, FP16/BF16 and head dimension 32, 64 or 128. |
+| `FASTSAM3D_SPARSE_KERNEL=packed` | Gather K/V for FlashAttention or use the selected SDPA or xFormers backend. |
+| `FASTSAM3D_SHARE_DINO=0` | Keep separate frozen DINOv2 backbones. |
+| `FASTSAM3D_MESH=dense` | Use full-grid surface extraction independently of mesh aggregation. |
+| `FASTSAM3D_VERBOSE=1` | Show step-level diagnostics. |
 
+The [runtime](sam3d_objects/pipeline/runtime.py) checks frozen encoder weights before sharing them and reuses features only within a request. The indexed attention kernel reads selected K/V rows directly. A separate kernel fuses Q/K normalization and scaling after projection. Small token sets use dense attention.
+
+```bash
+python -B -m unittest discover -s tests -v
+python tests/test_sparse_attention.py -v --benchmark
+bash infer.sh --image_path sample/image.png --mask_index 0 \
+  --seed 42 --warmup 1 --repeat 3 --output_dir outputs/benchmark
+```
+
+The CLI's `--warmup` counts full untimed model calls. It is independent of denoising warm-up steps. The CLI synchronizes CUDA around inference and excludes initialization and file export. The separate attention benchmark measures a single synthetic layer with a precomputed layout.
+
+</details>
+
+<a id="citation"></a>
 ## 📄 Citation
 
-If you find this work helpful, please consider citing:
+If you use Fast-SAM3Dv2 in your research, please cite the [paper](https://arxiv.org/abs/2612.25956).
 
 ```bibtex
-@misc{feng2026fastsam3d3dfyimagesfaster,
-      title={Fast-SAM3D: 3Dfy Anything in Images but Faster}, 
-      author={Weilun Feng and Mingqiang Wu and Zhiliang Chen and Chuanguang Yang and Haotong Qin and Yuqi Li and Xiaokun Liu and Guoxin Fan and Zhulin An and Libo Huang and Yulun Zhang and Michele Magno and Yongjun Xu},
-      year={2026},
-      eprint={2602.05293},
-      archivePrefix={arXiv},
-      primaryClass={cs.CV},
-      url={https://arxiv.org/abs/2602.05293}, 
+@misc{wu2026fastsam3dv23dfyimagesfaster,
+  title = {Fast-SAM3Dv2: 3Dfy Anything in Images Faster with High-Fidelity Reconstruction},
+  author = {Mingqiang Wu and Chuanguang Yang and Weilun Feng and Zhiliang Chen
+            and Yuqi Li and Guoxin Fan and Jitao Lu and Zhulin An and Libo Huang
+            and Boyu Diao and Fei Wang and Yingli Tian and Tingwen Huang and Yongjun Xu},
+  year = {2026},
+  eprint = {2612.25956},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.CV},
+  url = {https://arxiv.org/abs/2612.25956}
 }
 ```
 
----
+## 🙏 Acknowledgements and licenses
 
-## 🙏 Acknowledgements
+We thank the teams behind [SAM 3D Objects](https://github.com/facebookresearch/sam-3d-objects), [DINOv2](https://github.com/facebookresearch/dinov2), [MoGe](https://github.com/microsoft/MoGe), PyTorch3D, FlexiCubes, gsplat, FlashAttention and Triton.
 
-This project is built upon the excellent [SAM3D](https://github.com/facebookresearch/sam-3d-objects) framework. We thank the authors for their outstanding work in open-world 3D reconstruction.
-
----
-
-## 📜 License
-
-This project is released under the [MIT License](LICENSE).
-
----
-## Star History
-
-<a href="https://www.star-history.com/?repos=wlfeng0509%2FFast-SAM3D&type=date&legend=bottom-right">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=wlfeng0509/Fast-SAM3D&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=wlfeng0509/Fast-SAM3D&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=wlfeng0509/Fast-SAM3D&type=date&legend=top-left" />
- </picture>
-</a>
----
+See the [SAM License](LICENSE-SAM), the [Gaussian Splatting license](licenses/LicenseRef-Inria.md) and the [third-party notices](NOTICE). Model weights are obtained separately.
 
 ## 📧 Contact
 
-For questions or suggestions, please open an issue or contact:
-
-- Weilun Feng: [fengweilun24s@ict.ac.cn](fengweilun24s@ict.ac.cn)
-
-- Mingqiang Wu wumingqiang25e@ict.ac.cn
-
-- Chuanguang Yang: [yangchuanguang@ict.ac.cn](mailto:yangchuanguang@ict.ac.cn)
-
-- Zhulin An: [anzhulin@ict.ac.cn](mailto:anzhulin@ict.ac.cn)
-
-  
-
----
-
-<p align="center">
-  ⭐ Star us on GitHub if you find this project helpful!
-</p>
+**Mingqiang Wu** · [Homepage](https://mingqiangwu.github.io/) · [wumingqiang25e@ict.ac.cn](mailto:wumingqiang25e@ict.ac.cn)

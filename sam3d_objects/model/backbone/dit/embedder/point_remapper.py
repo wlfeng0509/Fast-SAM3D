@@ -31,7 +31,7 @@ class PointRemapper(nn.Module):
             z = torch.log1p(z_exp)
             xy = xy_scaled / (1 + z_exp)
             return torch.cat([xy, z], dim=-1)
-        
+
         elif self.remap_type == "exp_disparity":
             xy_scaled, z_exp = points.split([2, 1], dim=-1)
             xy = xy_scaled / z_exp

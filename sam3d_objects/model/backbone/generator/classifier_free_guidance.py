@@ -1,11 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 from functools import partial
-from numbers import Number
 import torch
 import random
 from torch.utils import _pytree
-from torch.utils._pytree import tree_map_only
-from loguru import logger
+
 
 def _zeros_like(struct):
     def make_zeros(x):
@@ -32,11 +30,7 @@ def _drop_tensors(struct):
     Not using _pytree since we actually want to throw them instead of keeping them.
     """
     if isinstance(struct, dict):
-        return {
-            k: _drop_tensors(v)
-            for k, v in struct.items()
-            if not isinstance(v, torch.Tensor)
-        }
+        return {k: _drop_tensors(v) for k, v in struct.items() if not isinstance(v, torch.Tensor)}
     elif isinstance(struct, (list, tuple)):
         filtered = [_drop_tensors(x) for x in struct if not isinstance(x, torch.Tensor)]
         return tuple(filtered) if isinstance(struct, tuple) else filtered
@@ -73,10 +67,7 @@ class ClassifierFreeGuidance(torch.nn.Module):
     ):
         super().__init__()
 
-        if not (
-            unconditional_handling
-            in ClassifierFreeGuidance.UNCONDITIONAL_HANDLING_TYPES
-        ):
+        if not (unconditional_handling in ClassifierFreeGuidance.UNCONDITIONAL_HANDLING_TYPES):
             raise RuntimeError(
                 f"'{unconditional_handling}' is not valid for `unconditional_handling`, should be in {ClassifierFreeGuidance.UNCONDITIONAL_HANDLING_TYPES}"
             )
@@ -86,11 +77,9 @@ class ClassifierFreeGuidance(torch.nn.Module):
         self.strength = strength
         self.unconditional_handling = unconditional_handling
         self.interval = interval
-        self._make_unconditional_args = (
-            ClassifierFreeGuidance.UNCONDITIONAL_HANDLING_TYPES[
-                self.unconditional_handling
-            ]
-        )
+        self._make_unconditional_args = ClassifierFreeGuidance.UNCONDITIONAL_HANDLING_TYPES[
+            self.unconditional_handling
+        ]
 
     def _cfg_step_tensor(self, y_cond, y_uncond, strength):
         return (1 + strength) * y_cond - strength * y_uncond
@@ -99,11 +88,13 @@ class ClassifierFreeGuidance(torch.nn.Module):
         if isinstance(strength, dict):
             return _pytree.tree_map(self._cfg_step_tensor, y_cond, y_uncond, strength)
         else:
-            return _pytree.tree_map(partial(self._cfg_step_tensor, strength=strength), y_cond, y_uncond)
+            return _pytree.tree_map(
+                partial(self._cfg_step_tensor, strength=strength), y_cond, y_uncond
+            )
 
     def inner_forward(self, x, t, is_cond, strength, *args_cond, **kwargs_cond):
         y_cond = self.backbone(x, t, *args_cond, **kwargs_cond)
-        
+
         if is_cond:
             return y_cond
         else:
@@ -111,18 +102,15 @@ class ClassifierFreeGuidance(torch.nn.Module):
                 args_cond,
                 kwargs_cond,
             )
-            y_uncond = self.backbone(x, t, *args_cond, **kwargs_cond) 
+            y_uncond = self.backbone(x, t, *args_cond, **kwargs_cond)
 
             return self._cfg_step(y_cond, y_uncond, strength)
-
 
     def forward(self, x, t, *args_cond, **kwargs_cond):
         # handle case when no conditional arguments are provided
         if len(args_cond) + len(kwargs_cond) == 0:  # unconditional
             if self.unconditional_handling != "discard":
-                raise RuntimeError(
-                    f"cannot call `ClassifierFreeGuidance` module without condition"
-                )
+                raise RuntimeError("cannot call `ClassifierFreeGuidance` module without condition")
             return self.backbone(x, t)
         else:  # conditional arguments are provided
             # training mode
@@ -137,28 +125,19 @@ class ClassifierFreeGuidance(torch.nn.Module):
             else:  # inference mode
                 strength = get_strength(self.strength, self.interval, t)
                 is_cond = not any(x > 0.0 for x in _pytree.tree_flatten(strength)[0])
-                
-                return self.inner_forward(
-                    x, t, is_cond, strength, *args_cond, **kwargs_cond
-                )
+
+                return self.inner_forward(x, t, is_cond, strength, *args_cond, **kwargs_cond)
 
 
 def get_strength(strength, interval, t):
     if interval is None:
         return _pytree.tree_map(lambda x: 0.0, strength)
-    
+
     # If interval is not a dict (single tuple), broadcast it
     if not isinstance(interval, dict):
-        return _pytree.tree_map(
-            lambda x: x if interval[0] <= t <= interval[1] else 0.0,
-            strength
-        )
+        return _pytree.tree_map(lambda x: x if interval[0] <= t <= interval[1] else 0.0, strength)
 
-    return _pytree.tree_map(
-        lambda x, iv: x if iv[0] <= t <= iv[1] else 0.0,
-        strength,
-        interval
-    )
+    return _pytree.tree_map(lambda x, iv: x if iv[0] <= t <= iv[1] else 0.0, strength, interval)
 
 
 class PointmapCFG(ClassifierFreeGuidance):
@@ -169,24 +148,29 @@ class PointmapCFG(ClassifierFreeGuidance):
 
     def _cfg_step_tensor(self, y_cond, y_uncond, y_unpm, strength, strength_pm):
         # https://arxiv.org/abs/2411.18613
-        return y_cond \
-            + strength_pm * (y_cond - y_unpm) \
-            + strength * (y_unpm - y_uncond)
+        return y_cond + strength_pm * (y_cond - y_unpm) + strength * (y_unpm - y_uncond)
 
     def _cfg_step(self, y_cond, y_uncond, y_pm, strength, strength_pm):
         if isinstance(strength, dict):
-            return _pytree.tree_map(self._cfg_step_tensor, y_cond, y_uncond, y_pm, strength, strength_pm)
+            return _pytree.tree_map(
+                self._cfg_step_tensor, y_cond, y_uncond, y_pm, strength, strength_pm
+            )
         else:
-            return _pytree.tree_map(partial(self._cfg_step_tensor, strength=strength, strength_pm=strength_pm), y_cond, y_uncond, y_pm)
+            return _pytree.tree_map(
+                partial(self._cfg_step_tensor, strength=strength, strength_pm=strength_pm),
+                y_cond,
+                y_uncond,
+                y_pm,
+            )
 
     def inner_forward(self, x, t, is_cond, strength, strength_pm, *args_cond, **kwargs_cond):
         y_cond = self.backbone(x, t, *args_cond, **kwargs_cond)
 
         if is_cond:
             return y_cond
-        else:                        
+        else:
             force_drop_modalities = self.backbone.condition_embedder.force_drop_modalities
-            self.backbone.condition_embedder.force_drop_modalities = ['pointmap', 'rgb_pointmap']
+            self.backbone.condition_embedder.force_drop_modalities = ["pointmap", "rgb_pointmap"]
             y_pm = self.backbone(x, t, *args_cond, **kwargs_cond)
             self.backbone.condition_embedder.force_drop_modalities = force_drop_modalities
 
@@ -201,9 +185,7 @@ class PointmapCFG(ClassifierFreeGuidance):
         # handle case when no conditional arguments are provided
         if len(args_cond) + len(kwargs_cond) == 0:  # unconditional
             if self.unconditional_handling != "discard":
-                raise RuntimeError(
-                    f"cannot call `ClassifierFreeGuidance` module without condition"
-                )
+                raise RuntimeError("cannot call `ClassifierFreeGuidance` module without condition")
             return self.backbone(x, t)
         else:  # conditional arguments are provided
             # training mode
@@ -241,9 +223,7 @@ class ClassifierFreeGuidanceWithExternalUnconditionalProbability(ClassifierFreeG
         # handle case when no conditional arguments are provided
         if len(args_cond) + len(kwargs_cond) == 0:  # unconditional
             if self.unconditional_handling != "discard":
-                raise RuntimeError(
-                    f"cannot call `ClassifierFreeGuidance` module without condition"
-                )
+                raise RuntimeError("cannot call `ClassifierFreeGuidance` module without condition")
             return self.backbone(x, t)
         else:  # conditional arguments are provided
             # training mode
@@ -257,16 +237,8 @@ class ClassifierFreeGuidanceWithExternalUnconditionalProbability(ClassifierFreeG
             else:  # inference mode
                 strength = get_strength(self.strength, self.interval, t)
                 is_cond = not any(x > 0.0 for x in _pytree.tree_flatten(strength)[0])
-                
-                return self.inner_forward(
-                    x, 
-                    t, 
-                    is_cond, 
-                    strength, 
-                    *args_cond, 
-                    **kwargs_cond
-                )
-            
+
+                return self.inner_forward(x, t, is_cond, strength, *args_cond, **kwargs_cond)
 
 
 class ClassifierFreeGuidance_token(ClassifierFreeGuidance):
@@ -287,10 +259,7 @@ class ClassifierFreeGuidance_token(ClassifierFreeGuidance):
     ):
         super().__init__()
 
-        if not (
-            unconditional_handling
-            in ClassifierFreeGuidance.UNCONDITIONAL_HANDLING_TYPES
-        ):
+        if not (unconditional_handling in ClassifierFreeGuidance.UNCONDITIONAL_HANDLING_TYPES):
             raise RuntimeError(
                 f"'{unconditional_handling}' is not valid for `unconditional_handling`, should be in {ClassifierFreeGuidance.UNCONDITIONAL_HANDLING_TYPES}"
             )
@@ -300,11 +269,9 @@ class ClassifierFreeGuidance_token(ClassifierFreeGuidance):
         self.strength = strength
         self.unconditional_handling = unconditional_handling
         self.interval = interval
-        self._make_unconditional_args = (
-            ClassifierFreeGuidance.UNCONDITIONAL_HANDLING_TYPES[
-                self.unconditional_handling
-            ]
-        )
+        self._make_unconditional_args = ClassifierFreeGuidance.UNCONDITIONAL_HANDLING_TYPES[
+            self.unconditional_handling
+        ]
 
     def _cfg_step_tensor(self, y_cond, y_uncond, strength):
         return (1 + strength) * y_cond - strength * y_uncond
@@ -313,11 +280,17 @@ class ClassifierFreeGuidance_token(ClassifierFreeGuidance):
         if isinstance(strength, dict):
             return _pytree.tree_map(self._cfg_step_tensor, y_cond, y_uncond, strength)
         else:
-            return _pytree.tree_map(partial(self._cfg_step_tensor, strength=strength), y_cond, y_uncond)
+            return _pytree.tree_map(
+                partial(self._cfg_step_tensor, strength=strength), y_cond, y_uncond
+            )
 
-    def inner_forward(self, x, t, is_cond, strength, *args_cond, fast_update_indices=None, **kwargs_cond):
-        y_cond = self.backbone(x, t, *args_cond, fast_update_indices=fast_update_indices, **kwargs_cond)
-        
+    def inner_forward(
+        self, x, t, is_cond, strength, *args_cond, fast_update_indices=None, **kwargs_cond
+    ):
+        y_cond = self.backbone(
+            x, t, *args_cond, fast_update_indices=fast_update_indices, **kwargs_cond
+        )
+
         if is_cond:
             return y_cond
         else:
@@ -325,7 +298,9 @@ class ClassifierFreeGuidance_token(ClassifierFreeGuidance):
                 args_cond,
                 kwargs_cond,
             )
-            y_uncond = self.backbone(x, t, *args_cond, fast_update_indices=fast_update_indices, **kwargs_cond) 
+            y_uncond = self.backbone(
+                x, t, *args_cond, fast_update_indices=fast_update_indices, **kwargs_cond
+            )
 
             return self._cfg_step(y_cond, y_uncond, strength)
 
@@ -333,10 +308,8 @@ class ClassifierFreeGuidance_token(ClassifierFreeGuidance):
 
         if len(args_cond) + len(kwargs_cond) == 0:  # unconditional
             if self.unconditional_handling != "discard":
-                raise RuntimeError(
-                    f"cannot call `ClassifierFreeGuidance` module without condition"
-                )
-            # pass to backbone
+                raise RuntimeError("cannot call `ClassifierFreeGuidance` module without condition")
+
             return self.backbone(x, t, fast_update_indices=fast_update_indices)
         else:  # conditional arguments are provided
             # training mode
@@ -347,23 +320,35 @@ class ClassifierFreeGuidance_token(ClassifierFreeGuidance):
                         args_cond,
                         kwargs_cond,
                     )
-                return self.backbone(x, t, *args_cond, fast_update_indices=fast_update_indices, **kwargs_cond)
+                return self.backbone(
+                    x, t, *args_cond, fast_update_indices=fast_update_indices, **kwargs_cond
+                )
             else:  # inference mode
                 strength = get_strength(self.strength, self.interval, t)
                 is_cond = not any(x > 0.0 for x in _pytree.tree_flatten(strength)[0])
-                
+
                 return self.inner_forward(
-                    x, t, is_cond, strength, *args_cond, fast_update_indices=fast_update_indices, **kwargs_cond
+                    x,
+                    t,
+                    is_cond,
+                    strength,
+                    *args_cond,
+                    fast_update_indices=fast_update_indices,
+                    **kwargs_cond,
                 )
 
 
-class ClassifierFreeGuidanceWithExternalUnconditionalProbability_token(ClassifierFreeGuidanceWithExternalUnconditionalProbability):
+class ClassifierFreeGuidanceWithExternalUnconditionalProbability_token(
+    ClassifierFreeGuidanceWithExternalUnconditionalProbability
+):
 
     def __init__(self, *args, use_unconditional_from_flow_matching=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.use_unconditional_from_flow_matching = use_unconditional_from_flow_matching
 
-    def forward(self, x, t, *args_cond, fast_update_indices=None, p_unconditional=None, **kwargs_cond):
+    def forward(
+        self, x, t, *args_cond, fast_update_indices=None, p_unconditional=None, **kwargs_cond
+    ):
         # p_unconditional should be a value in [0, 1], indicating the probability of unconditional
 
         if p_unconditional is None:
@@ -374,9 +359,7 @@ class ClassifierFreeGuidanceWithExternalUnconditionalProbability_token(Classifie
         # handle case when no conditional arguments are provided
         if len(args_cond) + len(kwargs_cond) == 0:  # unconditional
             if self.unconditional_handling != "discard":
-                raise RuntimeError(
-                    f"cannot call `ClassifierFreeGuidance` module without condition"
-                )
+                raise RuntimeError("cannot call `ClassifierFreeGuidance` module without condition")
             return self.backbone(x, t, fast_update_indices=fast_update_indices)
         else:  # conditional arguments are provided
             # training mode
@@ -386,18 +369,19 @@ class ClassifierFreeGuidanceWithExternalUnconditionalProbability_token(Classifie
                         args_cond,
                         kwargs_cond,
                     )
-                return self.backbone(x, t, *args_cond, fast_update_indices=fast_update_indices, **kwargs_cond)
+                return self.backbone(
+                    x, t, *args_cond, fast_update_indices=fast_update_indices, **kwargs_cond
+                )
             else:  # inference mode
                 strength = get_strength(self.strength, self.interval, t)
                 is_cond = not any(x > 0.0 for x in _pytree.tree_flatten(strength)[0])
-                
+
                 return self.inner_forward(
-                    x, 
-                    t, 
-                    is_cond, 
-                    strength, 
-                    *args_cond, 
-                    fast_update_indices=fast_update_indices, 
-                    **kwargs_cond
+                    x,
+                    t,
+                    is_cond,
+                    strength,
+                    *args_cond,
+                    fast_update_indices=fast_update_indices,
+                    **kwargs_cond,
                 )
-            

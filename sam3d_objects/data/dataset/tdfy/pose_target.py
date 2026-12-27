@@ -480,10 +480,10 @@ class ScaleShiftInvariantWTranslationScale(PoseTargetConvention):
 
 class DisparitySpace(PoseTargetConvention):
     pose_target_convention: str = "DisparitySpace"
-    
+
     @classmethod
     def from_instance_pose(cls, instance_pose: InstancePose, normalize: bool = False) -> PoseTarget:
- 
+
         # x_instance_scale = orig_scale / scene_scale
         # x_instance_translation = [x/z, y/z, 0]  / scene_scale
         # x_translation_scale = z  / scene_scale
@@ -508,7 +508,6 @@ class DisparitySpace(PoseTargetConvention):
         x_instance_scale = torch.exp(x_instance_scale_log)
 
 
-
         return PoseTarget(
             x_instance_scale=x_instance_scale,
             x_instance_translation=x_instance_translation,
@@ -528,7 +527,7 @@ class DisparitySpace(PoseTargetConvention):
             raise ValueError(f"x_scene_center must be (N+1)D and x_instance_translation must be (N+1)D, but got {pose_target.x_scene_center.ndim} and {pose_target.x_instance_translation.ndim}")
         shift_xy, shift_z_log = pose_target.x_scene_center.unsqueeze(-2).split([2, 1], dim=-1)
         scene_z_scale = torch.exp(shift_z_log)
- 
+
         z = pose_target.x_translation_scale
         ins_translation = pose_target.x_instance_translation.clone()
         ins_translation[...,2] = 1.0
@@ -554,7 +553,6 @@ class DisparitySpace(PoseTargetConvention):
     def from_invariant(cls, invariant_targets: InvariantPoseTarget, normalize: bool = False) -> PoseTarget:
         instance_pose = InvariantPoseTarget.to_instance_pose(invariant_targets)
         return cls.from_instance_pose(instance_pose, normalize=normalize)
-
 
 
 class NormalizedSceneScale(PoseTargetConvention):
@@ -690,9 +688,9 @@ class Identity(PoseTargetConvention):
     Direct passthrough mapping between instance pose and pose target values.
     This preserves all values including scene_scale and scene_shift.
     """
-    
+
     pose_target_convention: str = "Identity"
-    
+
     @classmethod
     def from_instance_pose(cls, instance_pose: InstancePose) -> PoseTarget:
         return PoseTarget(
@@ -704,7 +702,7 @@ class Identity(PoseTargetConvention):
             x_translation_scale=torch.ones_like(instance_pose.instance_scale_l2c)[..., 0].unsqueeze(-1),
             pose_target_convention=cls.pose_target_convention,
         )
-    
+
     @classmethod
     def to_instance_pose(cls, pose_target: PoseTarget) -> InstancePose:
         return InstancePose(
@@ -714,12 +712,12 @@ class Identity(PoseTargetConvention):
             scene_scale=pose_target.x_scene_scale,
             scene_shift=pose_target.x_scene_center,
         )
-    
+
     @classmethod
     def to_invariant(cls, pose_target: PoseTarget) -> InvariantPoseTarget:
         instance_pose = cls.to_instance_pose(pose_target)
         return InvariantPoseTarget.from_instance_pose(instance_pose)
-    
+
     @classmethod
     def from_invariant(cls, invariant_targets: InvariantPoseTarget) -> PoseTarget:
         instance_pose = InvariantPoseTarget.to_instance_pose(invariant_targets)

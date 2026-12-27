@@ -1,14 +1,6 @@
-CUDA_VISIBLE_DEVICES=0 python /data3/wmq/Fast-sam3d-objects/notebook/infer.py \
-    --image_path /data3/wmq/Fast-sam3d-objects/notebook/images/shutterstock_stylish_kidsroom_1640806567/image.png \
-    --mask_index 14 \
-    --output_dir /data3/wmq/Fast-sam3d-objects/Look \
-    --ss_faster_stride 3 \
-    --ss_warmup 2 \
-    --ss_order 1 \
-    --ss_momentum_beta 0.5 \
-    --slat_thresh 1.5 \
-    --slat_warmup 3 \
-    --slat_token_ratio 0.1 \
-    --mesh_spectral_threshold_low 0.5 \
-    --mesh_spectral_threshold_high 0.7 \
-    --enable_acceleration \
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+examples="${FASTSAM3D_EXAMPLES:-$root/notebook/images}"
+sample="$examples/shutterstock_stylish_kidsroom_1640806567"
+exec python "$root/notebook/infer.py" --image_path "$sample/image.png" --enable_acceleration "$@"

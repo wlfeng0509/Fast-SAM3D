@@ -31,15 +31,12 @@ def masked_sdpa(q, k, v, q_seqlen, kv_seqlen):
     """
     Mimic xFormers' memory_efficient_attention using PyTorch 2.0 scaled_dot_product_attention.
     """
-    # Build the block-diagonal additive mask
-    # shape: [sum_q_len, sum_kv_len] with 0 where allowed, -inf where masked
-    attn_mask_2d = block_diag_attn_mask(
-        q_seqlen, kv_seqlen, device=q.device, dtype=q.dtype
-    )
-
-    # PyTorch’s scaled_dot_product_attention expects a mask broadcastable to
-    # [batch_size, n_heads, q_len, kv_len]. For a single batch, single head:
-    attn_mask_4d = attn_mask_2d.unsqueeze(0).unsqueeze(0)
+    attn_mask_4d = None
+    if len(q_seqlen) > 1:
+        # A single sequence has no forbidden pairs and needs no dense mask.
+        attn_mask_4d = block_diag_attn_mask(
+            q_seqlen, kv_seqlen, device=q.device, dtype=q.dtype
+        )[None, None]
     q = q.permute(0, 2, 1, 3)  # [N, H, L, C]
     k = k.permute(0, 2, 1, 3)  # [N, H, L, C]
     v = v.permute(0, 2, 1, 3)  # [N, H, L, C]

@@ -20,7 +20,7 @@ class Base(torch.nn.Module):
 
     @property
     def seed(self):
-        raise AttributeError(f"Cannot read attribute 'seed'.")
+        raise AttributeError("Cannot read attribute 'seed'.")
 
     @seed.setter
     def seed(self, value: int):
@@ -41,7 +41,7 @@ class Base(torch.nn.Module):
             *args_conditionals,
             **kwargs_conditionals,
         )
- 
+
     def generate(self, x_shape, x_device, *args_conditionals, **kwargs_conditionals):
         for _, xt, _ in self.generate_iter(
             x_shape,
@@ -49,11 +49,11 @@ class Base(torch.nn.Module):
             *args_conditionals,
             **kwargs_conditionals,
         ):
-           
+
             pass
-            
+
         return xt
-    
+
     def generate_iter(
         self,
         x_shape,

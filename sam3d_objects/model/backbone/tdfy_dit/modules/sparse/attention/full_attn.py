@@ -256,7 +256,16 @@ def sparse_scaled_dot_product_attention(*args, **kwargs):
                 sum(kv_seqlen),
             ], f"SparseScaledDotProductSelfAttention: v shape mismatch"
 
-    if ATTN == "xformers":
+    if len(q_seqlen) == 1 and ATTN == "flash_attn":
+        # A single object has no sequence boundaries. Avoid rebuilding and
+        # transferring two CUDA prefix-sum tensors in every cross-attention.
+        if num_all_args == 1:
+            out = flash_attn.flash_attn_qkvpacked_func(qkv[None])[0]
+        elif num_all_args == 2:
+            out = flash_attn.flash_attn_kvpacked_func(q[None], kv[None])[0]
+        else:
+            out = flash_attn.flash_attn_func(q[None], k[None], v[None])[0]
+    elif ATTN == "xformers":
         if num_all_args == 1:
             q, k, v = qkv.unbind(dim=1)
         elif num_all_args == 2:

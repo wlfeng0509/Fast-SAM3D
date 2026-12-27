@@ -35,7 +35,7 @@ class PreProcessor:
     # New fields for pointmap support
     pointmap_transform: Callable = (None,)
     img_mask_pointmap_joint_transform: list[Callable] = (None,)
-    
+
     # Pointmap normalization option
     normalize_pointmap: bool = False
     pointmap_normalizer: Optional[Callable] = None
@@ -66,17 +66,17 @@ class PreProcessor:
             # old behavior: Pose is normalized to the pointmap center, but pointmap is not
             _, pointmap_scale, pointmap_shift = pointmap_normalizer.normalize(pointmap, mask)
             return pointmap, pointmap_scale, pointmap_shift
-        
+
         if scale is not None or shift is not None:
             return pointmap_normalizer.normalize(pointmap, mask, scale, shift)
-            
+
         return pointmap_normalizer.normalize(pointmap, mask)
 
     def _process_image_mask_pointmap_mess(
         self, rgb_image, rgb_image_mask, pointmap=None
     ):
         """Extended version that handles pointmaps"""
- 
+
         # Apply pointmap normalization if enabled
         pointmap_for_crop, pointmap_scale, pointmap_shift = self._normalize_pointmap(
             pointmap, rgb_image_mask, self.pointmap_normalizer
@@ -104,7 +104,7 @@ class PreProcessor:
         #   : apply individual transforms only
         rgb_image = self._apply_transform(rgb_image, self.img_transform)
         rgb_image_mask = self._apply_transform(rgb_image_mask, self.mask_transform)
-        
+
         rgb_pointmap, rgb_pointmap_scale, rgb_pointmap_shift = self._normalize_pointmap(
             pointmap, rgb_image_mask, self.rgb_pointmap_normalizer, pointmap_scale, pointmap_shift
         )
@@ -127,7 +127,7 @@ class PreProcessor:
                     "rgb_pointmap": rgb_pointmap,
                 }
             )
-            
+
         # Add normalization parameters if normalization was applied
         if pointmap_scale is not None and pointmap_shift is not None:
             result.update(

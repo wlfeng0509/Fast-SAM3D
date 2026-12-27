@@ -39,7 +39,7 @@ class PointPatchEmbed(nn.Module):
         # (1) point embedding
         self.point_proj = nn.Linear(3, embed_dim)
         self.invalid_xyz_token = nn.Parameter(torch.zeros(embed_dim))
-        
+
         # Special embedding for dropped patches (used during dropout)
         # Alternative dropout strategies to consider:
         # 1. Drop all tokens entirely or use a single token only
@@ -81,7 +81,7 @@ class PointPatchEmbed(nn.Module):
         nn.init.normal_(self.pos_embed_window, std=0.02)
         nn.init.normal_(self.cls_token, std=0.02)
         nn.init.normal_(self.invalid_xyz_token, std=0.02)
-        
+
         # Initialize dropped pointmap token if dropout is enabled
         if self.dropout_prob > 0:
             nn.init.normal_(self.dropped_xyz_token, std=0.02)
@@ -109,15 +109,15 @@ class PointPatchEmbed(nn.Module):
         """
         Apply dropout to pointmap embeddings.
         Drops entire pointmap for selected samples during training or when forced.
-        
+
         When force_dropout_always is True, always drops pointmap regardless of training mode.
         """
         # Check if we should apply dropout
         should_apply_dropout = (self.training or self.force_dropout_always) and self.dropout_prob > 0
-        
+
         if not should_apply_dropout:
             return embeddings
-        
+
         # Check if dropout infrastructure exists
         if not hasattr(self, 'dropped_xyz_token'):
             if self.force_dropout_always:
@@ -126,9 +126,9 @@ class PointPatchEmbed(nn.Module):
                     "Re-initialize with dropout_prob > 0 to enable forced dropout."
                 )
             return embeddings
-            
+
         batch_size, n_windows, embed_dim = embeddings.shape
-        
+
         # Decide dropout behavior
         if self.force_dropout_always and not self.training:
             # When forced during inference, always drop (100% dropout)
@@ -136,11 +136,11 @@ class PointPatchEmbed(nn.Module):
         else:
             # Normal training dropout - use configured probability
             drop_mask = torch.rand(batch_size, device=embeddings.device) < self.dropout_prob
-        
+
         # Create dropped embedding for all windows - use same token for all patches
         # Shape: (batch_size, n_windows, embed_dim)
         dropped_embedding = self.dropped_xyz_token.view(1, 1, embed_dim).expand(batch_size, n_windows, embed_dim)
-        
+
         # Add positional embeddings to dropped tokens (same as regular embeddings get)
         n_windows_h = n_windows_w = int(n_windows ** 0.5)
         pos_embed_patch = self._get_pos_embed((n_windows_h, n_windows_w)).reshape(
@@ -149,7 +149,7 @@ class PointPatchEmbed(nn.Module):
         dropped_embedding = dropped_embedding + pos_embed_patch
         drop_mask_expanded = drop_mask.view(batch_size, 1, 1).expand_as(embeddings)
         embeddings = torch.where(drop_mask_expanded, dropped_embedding, embeddings)
-        
+
         return embeddings
 
     @torch._dynamo.disable()
@@ -179,7 +179,7 @@ class PointPatchEmbed(nn.Module):
 
         x[~valid_mask] = 0.0  # Stop gradient for invalid points
         x[~valid_mask] += self.invalid_xyz_token
-        
+
         return x, B, H, W
 
     def inner_forward(
@@ -211,19 +211,19 @@ class PointPatchEmbed(nn.Module):
         n_windows_h = H // self.patch_size
         n_windows_w = W // self.patch_size
         window_embeddings = toks[:, 0].view(B, n_windows_h * n_windows_w, self.embed_dim)
-    
+
         # Add positional embeddings
         pos_embed_patch = self._get_pos_embed((n_windows_h, n_windows_w)).reshape(
             1, n_windows_h * n_windows_w, self.embed_dim
         )
         out = window_embeddings + pos_embed_patch
-        
+
         # Apply dropout if enabled (during training OR when forced)
         if (self.training or self.force_dropout_always) and self.dropout_prob > 0:
             out = self.apply_pointmap_dropout(out)
-        
+
         return out
-    
+
     def forward(
         self, xyz: torch.Tensor, valid_mask: torch.Tensor = None
     ) -> torch.Tensor:

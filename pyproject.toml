@@ -2,29 +2,28 @@
 requires = ["hatchling", "hatch-requirements-txt"]
 build-backend = "hatchling.build"
 
-[tool.hatch.envs.default.env-vars]
-PIP_EXTRA_INDEX_URL = "https://pypi.ngc.nvidia.com https://download.pytorch.org/whl/cu121"
-
-[tool.hatch.metadata]
-# for git-referenced dependencies
-allow-direct-references = true
-
 [project]
-name = "sam3d_objects"
-version = "0.0.1"
-# required for "hatch-requirements-txt" to work
+name = "fastsam3dv2"
+version = "0.1.0"
+description = "Accelerated single-image 3D reconstruction with SAM 3D Objects"
+readme = "README.md"
+requires-python = ">=3.11"
 dynamic = ["dependencies", "optional-dependencies"]
 
-[tool.hatch.build]
-ignore-vcs = true
-include = ["**/*.py"]
-exclude = ["conftest.py", "*_test.py"]
+[tool.hatch.build.targets.wheel]
 packages = ["sam3d_objects"]
 
 [tool.hatch.metadata.hooks.requirements_txt]
 files = ["requirements.txt"]
 
 [tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]
-p3d = ["requirements.p3d.txt"]
-inference = ["requirements.inference.txt"]
+attention = ["requirements.p3d.txt"]
+demo = ["requirements.inference.txt"]
 dev = ["requirements.dev.txt"]
+
+[tool.black]
+line-length = 100
+target-version = ["py311"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

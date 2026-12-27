@@ -140,10 +140,8 @@ class SparseTensor:
         shape = []
         shape.append(coords[:, 0].max().item() + 1)
         shape.extend([*feats.shape[1:]])
-        # ⭐⭐
-        # Force each element in shape to int
         shape = [int(s) for s in shape]
-        
+
         return torch.Size(shape)
 
     def __cal_layout(self, coords, batch_size):
@@ -458,15 +456,12 @@ class SparseTensor:
 
 
 def sparse_batch_broadcast(input: SparseTensor, other: torch.Tensor) -> torch.Tensor:
-    """
-    Broadcast a 1D tensor to a sparse tensor along the batch dimension then perform an operation.
-
-    Args:
-        input (torch.Tensor): 1D tensor to broadcast.
-        target (SparseTensor): Sparse tensor to broadcast to.
-        op (callable): Operation to perform after broadcasting. Defaults to torch.add.
-    """
-    coords, feats = input.coords, input.feats
+    """Broadcast per-batch values to sparse feature rows for read-only use."""
+    feats = input.feats
+    if input.shape[0] == 1:
+        # Single-object modulation uses one vector per batch. Keep it as a
+        # read-only broadcast view instead of allocating one copy per token.
+        return other[0].to(feats).expand_as(feats)
     broadcasted = torch.zeros_like(feats)
     for k in range(input.shape[0]):
         broadcasted[input.layout[k]] = other[k]

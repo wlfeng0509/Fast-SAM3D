@@ -154,14 +154,16 @@ def load_model_from_checkpoint(
     remove_name: Union[List[str], None] = None,
     state_dict_key: Union[None, str, Iterable[str]] = "state_dict",
     state_dict_fn: Optional[Callable[[Any], Any]] = None,
+    keep_device: bool = False,
 ):
     logger.info(f"Loading checkpoint from {checkpoint_path}")
     if os.path.isfile(checkpoint_path):
-        checkpoint = torch.load(
-            checkpoint_path,
-            map_location=device,
-            weights_only=False,
-        )
+        # Memory-map modern archives so loading an embedder does not reread
+        # the entire generator or allocate a second copy of its CPU state.
+        with open(checkpoint_path, "rb") as stream:
+            use_mmap = stream.read(4) == b"PK\x03\x04"
+        checkpoint = torch.load(checkpoint_path, map_location=device,
+                                weights_only=False, mmap=use_mmap)
     elif os.path.isdir(checkpoint_path):  # sharded
         checkpoint = load_sharded_checkpoint(checkpoint_path, device=device)
     else:  # if neither a file nor a directory, path does not exist
@@ -196,7 +198,7 @@ def load_model_from_checkpoint(
 
     model.load_state_dict(state_dict, strict=strict)
 
-    if device is not None:
+    if device is not None and not keep_device:
         model = model.to(device)
 
     if freeze:

@@ -75,16 +75,14 @@ class SparseSubdivideBlock3d(nn.Module):
         Returns:
             an [N x C x ...] Tensor of outputs.
         """
-       
+
         h = self.act_layers(x)
         h = self.sub(h)
         x = self.sub(x)
         h = self.out_layers(h)
         h = h + self.skip_connection(x)
-    
+
         return h
-
-
 
 
 class SLatMeshDecoder(SparseTransformerBase):
@@ -183,7 +181,7 @@ class SLatMeshDecoder(SparseTransformerBase):
         """
         ret = []
         for i in range(x.shape[0]):
-            mesh = self.mesh_extractor(x[i], training=self.training)
+            mesh = self.mesh_extractor(x if x.shape[0] == 1 else x[i], training=self.training)
             ret.append(mesh)
         return ret
 
@@ -197,7 +195,7 @@ class SLatMeshDecoder(SparseTransformerBase):
 
         h = self.to_representation(h)
 
-        return h 
+        return h
 
 class SLatMeshDecoderTdfyWrapper(SLatMeshDecoder):
     def __init__(self, *args, **kwargs):

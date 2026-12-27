@@ -29,9 +29,9 @@ def infer_intrinsics_from_pointmap(
 ) -> dict:
     """
     Infer camera intrinsics from a point map.
-    
+
     Exact implementation matching moge library's inference logic.
-    
+
     Args:
         points: Point map tensor of shape (B, H, W, 3) or (H, W, 3)
         mask: Optional mask tensor of shape (B, H, W) or (H, W)
@@ -40,7 +40,7 @@ def infer_intrinsics_from_pointmap(
         force_projection: If True, recompute points using depth and intrinsics
         apply_mask: If True, apply mask to output points and depth
         device: Device for computation. If None, uses points.device
-    
+
     Returns:
         Dictionary containing:
         - 'points': Camera-space points
@@ -50,7 +50,7 @@ def infer_intrinsics_from_pointmap(
     """
     if device is None:
         device = points.device
-    
+
     # Handle batch dimension
     squeeze_batch = False
     if points.dim() == 3:
@@ -58,16 +58,16 @@ def infer_intrinsics_from_pointmap(
         if mask is not None:
             mask = mask.unsqueeze(0)
         squeeze_batch = True
-    
+
     height, width = points.shape[1:3]
     aspect_ratio = width / height
-    
+
     # Always process the output in fp32 precision
     with torch.autocast(device_type=device.type, dtype=torch.float32):
         points, mask, fov_x = map(lambda x: x.float() if isinstance(x, torch.Tensor) else x, [points, mask, fov_x])
 
         mask_binary = mask > mask_threshold if mask is not None else torch.ones_like(points[..., 0], dtype=torch.bool)
-        
+
         # Add finite check to handle NaN and inf values
         finite_mask = torch.isfinite(points).all(dim=-1)
         mask_binary = mask_binary & finite_mask
@@ -82,10 +82,10 @@ def infer_intrinsics_from_pointmap(
                 focal = focal[None].expand(points.shape[0])
             _, shift = recover_focal_shift(points, mask_binary, focal=focal)
         fx = focal / 2 * (1 + aspect_ratio ** 2) ** 0.5 / aspect_ratio
-        fy = focal / 2 * (1 + aspect_ratio ** 2) ** 0.5 
+        fy = focal / 2 * (1 + aspect_ratio ** 2) ** 0.5
         intrinsics = utils3d.torch.intrinsics_from_focal_center(fx, fy, 0.5, 0.5)
         depth = points[..., 2] + shift[..., None, None]
-        
+
         # If projection constraint is forced, recompute the point map using the actual depth map
         if force_projection:
             points = utils3d.torch.depth_to_points(depth, intrinsics=intrinsics)
@@ -104,5 +104,5 @@ def infer_intrinsics_from_pointmap(
         'depth': depth.squeeze(0) if squeeze_batch else depth,
         'mask': mask_binary.squeeze(0) if squeeze_batch else mask_binary,
     }
-    
+
     return return_dict

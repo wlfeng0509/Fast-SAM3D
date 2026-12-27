@@ -1,0 +1,51 @@
+enabled: true
+
+# Skip per-step tracing and online JSON output. The scheduler and predictor
+# are unchanged. Decoder benchmarking has its own switch below.
+quick_eval_mode: true
+
+# Every candidate step computes blocks [0, dicache_probe_depth) exactly; a
+# DiCache hit then reconstructs the final DiT hidden from cached total residuals.
+dicache_probe_depth: 1
+# Accumulated relative-L1 change of the exact m-th block; an excess refreshes.
+# With the exponential schedule below, this is the final-step threshold.  The
+# early threshold is lower so compute is allocated before the late-stage rise
+# in probe_delta crowds out early refreshes.
+dicache_threshold: 0.20       # best 0.20
+dicache_dynamic_threshold: true
+dicache_threshold_beta: 0.5
+dicache_warmup: 3
+dicache_audit: false
+dicache_audit_dir: ./outputs/audit
+
+# Anchor-wise structural stability guidance.  On full-compute steps the
+# predicted endpoint latent is decoded once, binarized, and compared with the
+# previous full anchor.  g_a = 1 + weight * per_step_Jaccard_change, and future
+# probe errors are accumulated as effective_delta = probe_delta * g_a.
+structure_stability_enabled: true
+structure_stability_weight: 1.0
+structure_occupancy_threshold: 0.0
+
+# Final cached-step predictor ablation.  Damping weights the latest exact
+# result and (1-damping) weights the extrapolated result.
+# reuse: damping=1; naive_extrapolation: damping=0;
+# fixed_damp: damping=dicache_fixed_damping; erde: adaptive damping.
+dicache_prediction_mode: erde
+dicache_fixed_damping: 0.5
+# Risk ablation: none=0, m_plus_c=m+c, h_m=h*m, h2_c=h^2*c,
+# erde=h*m+h^2*c.
+dicache_risk_mode: erde
+# Kept for compatibility with older configs.  If prediction_mode is omitted,
+# true selects ERDE and false selects naive_extrapolation.
+dicache_damping_enabled: true
+dicache_online_dir: ./outputs/ss_trace
+
+# Accurate CUDA-synchronized measurement of the overhead incurred by decoding
+# a predicted clean SS latent inside denoising.  all_steps measures the proposed
+# worst case; full_steps measures anchor-only online recalibration.
+decoder_benchmark_enabled: false
+decoder_benchmark_mode: all_steps  # all_steps | full_steps | cached_steps
+decoder_benchmark_dir: ./outputs/ss_decoder_benchmark
+# When non-empty, this is an exclusive 0-based full-compute schedule: only
+# listed steps run all blocks; every other step uses the DiCache path.
+full_steps:

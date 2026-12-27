@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 from typing import Union, Optional
+from .runtime import feature_cache
 from copy import deepcopy
 import numpy as np
 import torch
@@ -23,7 +24,6 @@ from sam3d_objects.pipeline.utils.pointmap import infer_intrinsics_from_pointmap
 from sam3d_objects.pipeline.inference_utils import o3d_plane_estimation, estimate_plane_area
 
 
-
 def camera_to_pytorch3d_camera(device="cpu") -> DecomposedTransform:
     """
     R3 camera space --> PyTorch3D camera space
@@ -40,6 +40,7 @@ def camera_to_pytorch3d_camera(device="cpu") -> DecomposedTransform:
         translation=r3_to_p3d_T,
         scale=torch.tensor(1.0, dtype=r3_to_p3d_R.dtype, device=device),
     )
+
 
 def recursive_fn_factory(fn):
     def recursive_fn(b):
@@ -69,15 +70,12 @@ def recursive_fn_factory(fn):
 recursive_contiguous = recursive_fn_factory(lambda x: x.contiguous())
 recursive_clone = recursive_fn_factory(torch.clone)
 
-def compile_wrapper(
-    fn, *, mode="max-autotune", fullgraph=True, dynamic=False, name=None
-):
+
+def compile_wrapper(fn, *, mode="max-autotune", fullgraph=True, dynamic=False, name=None):
     compiled_fn = torch.compile(fn, mode=mode, fullgraph=fullgraph, dynamic=dynamic)
 
     def compiled_fn_wrapper(*args, **kwargs):
-        with torch.autograd.profiler.record_function(
-            f"compiled {fn}" if name is None else name
-        ):
+        with torch.autograd.profiler.record_function(f"compiled {fn}" if name is None else name):
             cont_args = recursive_contiguous(args)
             cont_kwargs = recursive_contiguous(kwargs)
             result = compiled_fn(*cont_args, **cont_kwargs)
@@ -87,17 +85,20 @@ def compile_wrapper(
     return compiled_fn_wrapper
 
 
-                                                                                                                                                                                                                                                          
 class InferencePipelinePointMap(InferencePipeline):
 
     def __init__(
-        self, *args, depth_model, layout_post_optimization_method=None, clip_pointmap_beyond_scale=None, **kwargs
+        self,
+        *args,
+        depth_model,
+        layout_post_optimization_method=None,
+        clip_pointmap_beyond_scale=None,
+        **kwargs,
     ):
         self.depth_model = depth_model
         self.layout_post_optimization_method = layout_post_optimization_method
         self.clip_pointmap_beyond_scale = clip_pointmap_beyond_scale
         super().__init__(*args, **kwargs)
-
 
     def _compile(self):
         torch._dynamo.config.cache_size_limit = 64
@@ -105,9 +106,7 @@ class InferencePipelinePointMap(InferencePipeline):
         torch._dynamo.config.capture_scalar_outputs = True
         compile_mode = "max-autotune"
 
-        for embedder, _ in self.condition_embedders[
-            "ss_condition_embedder"
-        ].embedder_list:
+        for embedder, _ in self.condition_embedders["ss_condition_embedder"].embedder_list:
             if isinstance(embedder, PointPatchEmbed):
                 logger.info("Found PointPatchEmbed")
                 embedder.inner_forward = compile_wrapper(
@@ -151,22 +150,21 @@ class InferencePipelinePointMap(InferencePipeline):
                     ss_input_dict = self.preprocess_image(
                         image, self.ss_preprocessor, pointmap=pointmap
                     )
-                    ss_return_dict = self.sample_sparse_structure(
+                    ss_return_dict, _, _ = self.sample_sparse_structure(
                         ss_input_dict, inference_steps=None
                     )
 
-                    _ = self.run_layout_model(
-                        ss_input_dict,
+                    self.pose_decoder(
                         ss_return_dict,
-                        inference_steps=None,
+                        scene_scale=ss_input_dict.get("pointmap_scale"),
+                        scene_shift=ss_input_dict.get("pointmap_shift"),
                     )
+
     def _preprocess_image_and_mask_pointmap(
         self, rgb_image, mask_image, pointmap, img_mask_pointmap_joint_transform
     ):
         for trans in img_mask_pointmap_joint_transform:
-            rgb_image, mask_image, pointmap = trans(
-                rgb_image, mask_image, pointmap=pointmap
-            )
+            rgb_image, mask_image, pointmap = trans(rgb_image, mask_image, pointmap=pointmap)
         return rgb_image, mask_image, pointmap
 
     def preprocess_image(
@@ -174,26 +172,26 @@ class InferencePipelinePointMap(InferencePipeline):
         image: Union[Image.Image, np.ndarray],
         preprocessor,
         pointmap=None,
-    ) -> torch.Tensor:
+        rgba=None,
+    ) -> dict:
 
         if not isinstance(image, np.ndarray):
             image = np.array(image)
 
- 
         assert image.ndim == 3  # no batch dimension as of now
         assert image.shape[-1] == 4  # rgba format
         assert image.dtype == np.uint8  # [0,255] range
 
-        rgba_image = torch.from_numpy(self.image_to_float(image))
-        rgba_image = rgba_image.permute(2, 0, 1).contiguous()
+        rgba_image = rgba
+        if rgba_image is None:
+            rgba_image = torch.from_numpy(self.image_to_float(image)).permute(2, 0, 1).contiguous()
         rgb_image = rgba_image[:3]
         rgb_image_mask = get_mask(rgba_image, None, "ALPHA_CHANNEL")
 
         preprocessor_return_dict = preprocessor._process_image_mask_pointmap_mess(
             rgb_image, rgb_image_mask, pointmap
         )
-        
- 
+
         _item = preprocessor_return_dict
         item = {
             "mask": _item["mask"][None].to(self.device),
@@ -201,9 +199,9 @@ class InferencePipelinePointMap(InferencePipeline):
             "rgb_image": _item["rgb_image"][None].to(self.device),
             "rgb_image_mask": _item["rgb_image_mask"][None].to(self.device),
         }
- 
+
         if pointmap is not None and preprocessor.pointmap_transform != (None,):
-            item["pointmap"] = _item["pointmap"][None].to(self.device) 
+            item["pointmap"] = _item["pointmap"][None].to(self.device)
             item["rgb_pointmap"] = _item["rgb_pointmap"][None].to(self.device)
             item["pointmap_scale"] = _item["pointmap_scale"][None].to(self.device)
             item["pointmap_shift"] = _item["pointmap_shift"][None].to(self.device)
@@ -212,7 +210,9 @@ class InferencePipelinePointMap(InferencePipeline):
 
         return item
 
-    def _clip_pointmap(self, pointmap: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _clip_pointmap(
+        self, pointmap: torch.Tensor, mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.clip_pointmap_beyond_scale is None:
             return pointmap
 
@@ -220,8 +220,7 @@ class InferencePipelinePointMap(InferencePipeline):
         if mask.dim() == 2:
             mask = mask.unsqueeze(0)
         mask_resized = torchvision.transforms.functional.resize(
-            mask, pointmap_size,
-            interpolation=torchvision.transforms.InterpolationMode.NEAREST
+            mask, pointmap_size, interpolation=torchvision.transforms.InterpolationMode.NEAREST
         ).squeeze(0)
 
         pointmap_flat = pointmap.reshape(3, -1)
@@ -232,25 +231,24 @@ class InferencePipelinePointMap(InferencePipeline):
         logger.info(f"mask_distance: {mask_distance}")
         pointmap_clipped_flat = torch.where(
             pointmap_flat[2, ...].abs() > self.clip_pointmap_beyond_scale * mask_distance,
-            torch.full_like(pointmap_flat, float('nan')),
-            pointmap_flat
+            torch.full_like(pointmap_flat, float("nan")),
+            pointmap_flat,
         )
         pointmap_clipped = pointmap_clipped_flat.reshape(pointmap.shape)
-        return pointmap_clipped 
+        return pointmap_clipped
 
-
-    def compute_pointmap(self, image, pointmap=None):
-        loaded_image = self.image_to_float(image)
-        loaded_image = torch.from_numpy(loaded_image)
-        loaded_mask = loaded_image[..., -1]
-        loaded_image = loaded_image.permute(2, 0, 1).contiguous()[:3]
+    def compute_pointmap(self, image, pointmap=None, rgba=None):
+        if rgba is None:
+            rgba = torch.from_numpy(self.image_to_float(image)).permute(2, 0, 1).contiguous()
+        loaded_mask = rgba[-1]
+        loaded_image = rgba[:3]
 
         if pointmap is None:
             with torch.no_grad():
                 with torch.autocast(device_type="cuda", dtype=self.dtype):
                     output = self.depth_model(loaded_image)
             pointmaps = output["pointmaps"]
-    
+
             camera_convention_transform = (
                 Transform3d()
                 .rotate(camera_to_pytorch3d_camera(device=self.device).rotation)
@@ -259,22 +257,26 @@ class InferencePipelinePointMap(InferencePipeline):
             points_tensor = camera_convention_transform.transform_points(pointmaps)
             intrinsics = output.get("intrinsics", None)
         else:
-    
+
             output = {}
             points_tensor = pointmap.to(self.device)
-            if loaded_image.shape != points_tensor.shape:
+            if loaded_image.shape[-2:] != points_tensor.shape[:2]:
                 # Interpolate points_tensor to match loaded_image size
                 # loaded_image has shape [3, H, W], we need H and W
-                points_tensor = torch.nn.functional.interpolate(
-                    points_tensor.permute(2, 0, 1).unsqueeze(0),
-                    size=(loaded_image.shape[1], loaded_image.shape[2]),
-                    mode="nearest",
-                ).squeeze(0).permute(1, 2, 0)
+                points_tensor = (
+                    torch.nn.functional.interpolate(
+                        points_tensor.permute(2, 0, 1).unsqueeze(0),
+                        size=(loaded_image.shape[1], loaded_image.shape[2]),
+                        mode="nearest",
+                    )
+                    .squeeze(0)
+                    .permute(1, 2, 0)
+                )
             intrinsics = None
 
         points_tensor = points_tensor.permute(2, 0, 1)
-        points_tensor = self._clip_pointmap(points_tensor, loaded_mask) 
-        
+        points_tensor = self._clip_pointmap(points_tensor, loaded_mask)
+
         # Prepare the point map tensor
         point_map_tensor = {
             "pointmap": points_tensor,
@@ -287,26 +289,28 @@ class InferencePipelinePointMap(InferencePipeline):
             )
             point_map_tensor["intrinsics"] = intrinsics_result["intrinsics"]
 
+        else:
+            point_map_tensor["intrinsics"] = intrinsics
         return point_map_tensor
 
     def run_post_optimization(self, mesh_glb, intrinsics, pose_dict, layout_input_dict):
         intrinsics = intrinsics.clone()
-        fx, fy = intrinsics[0, 0], intrinsics[1, 1] 
+        fx, fy = intrinsics[0, 0], intrinsics[1, 1]
         re_focal = min(fx, fy)
-        intrinsics[0, 0], intrinsics[1, 1] = re_focal, re_focal 
+        intrinsics[0, 0], intrinsics[1, 1] = re_focal, re_focal
         revised_quat, revised_t, revised_scale, final_iou, _, _ = (
             self.layout_post_optimization_method(
-                mesh_glb, 
-                pose_dict["rotation"], 
+                mesh_glb,
+                pose_dict["rotation"],
                 pose_dict["translation"],
                 pose_dict["scale"],
                 layout_input_dict["rgb_image_mask"][0, 0],
                 layout_input_dict["rgb_pointmap"][0].permute(1, 2, 0),
-                intrinsics, 
+                intrinsics,
                 min_size=518,
             )
         )
-    
+
         return {
             "rotation": revised_quat,
             "translation": revised_t,
@@ -314,132 +318,136 @@ class InferencePipelinePointMap(InferencePipeline):
             "iou": final_iou,
         }
 
-
     def run(
         self,
-        image: Union[None, Image.Image, np.ndarray],    
-        mask: Union[None, Image.Image, np.ndarray] = None, 
+        image: Union[None, Image.Image, np.ndarray],
+        mask: Union[None, Image.Image, np.ndarray] = None,
         seed: Optional[int] = None,
-        stage1_only=False,  
+        stage1_only=False,
         with_mesh_postprocess=True,
-        with_texture_baking=True, 
-        with_layout_postprocess=True, 
+        with_texture_baking=True,
+        with_layout_postprocess=True,
         use_vertex_color=False,
         stage1_inference_steps=None,
         stage2_inference_steps=None,
         use_stage1_distillation=False,
         use_stage2_distillation=False,
-        pointmap=None, 
+        pointmap=None,
         decode_formats=None,
-        estimate_plane=False, 
+        estimate_plane=False,
     ) -> dict:
-        
+
         image = self.merge_image_and_mask(image, mask)
 
-        with self.device: 
-            logger.info("compute_pointmap begin")
-            pointmap_dict = self.compute_pointmap(image, pointmap)
+        with self.device:
+            logger.info("Estimating scene depth")
+            # Decode and normalize the large input once for all three consumers.
+            rgba = torch.from_numpy(image).permute(2, 0, 1).contiguous().float().div_(255)
+            pointmap_dict = self.compute_pointmap(image, pointmap, rgba=rgba)
             pointmap = pointmap_dict["pointmap"]
             pts = type(self)._down_sample_img(pointmap)
-            pts_colors = type(self)._down_sample_img(pointmap_dict["pts_color"]) 
-            logger.info("compute_pointmap finish")
+            pts_colors = type(self)._down_sample_img(pointmap_dict["pts_color"])
 
             if estimate_plane:
                 return self.estimate_plane(pointmap_dict, image)
-            
-            ss_input_dict = self.preprocess_image(
-                image, self.ss_preprocessor, pointmap=pointmap
-            )
 
-            slat_input_dict = self.preprocess_image(image, self.slat_preprocessor)
+            ss_input_dict = self.preprocess_image(
+                image, self.ss_preprocessor, pointmap=pointmap, rgba=rgba
+            )
+            slat_input_dict = self.preprocess_image(image, self.slat_preprocessor, rgba=rgba)
+            del rgba
 
             if seed is not None:
                 torch.manual_seed(seed)
 
             # SSG
-            ss_return_dict,map_tokens,coords_scores = self.sample_sparse_structure(
-                ss_input_dict, 
-                inference_steps=stage1_inference_steps,
-                use_distillation=use_stage1_distillation,
-                hfer_2d = self.hfer_2d,
-                ss_params = self.ss_params,
-            )
-           
-            pointmap_scale = ss_input_dict.get("pointmap_scale", None)
-            pointmap_shift = ss_input_dict.get("pointmap_shift", None)
-            
-
-            ss_return_dict.update(
-                self.pose_decoder( 
-                    ss_return_dict,
-                    scene_scale=pointmap_scale,
-                    scene_shift=pointmap_shift,
+            with feature_cache(enabled=not self.compile_model):
+                ss_return_dict, map_tokens, coords_scores = self.sample_sparse_structure(
+                    ss_input_dict,
+                    inference_steps=stage1_inference_steps,
+                    use_distillation=use_stage1_distillation,
+                    hfer_2d=self.hfer_2d,
+                    ss_params=self.ss_params,
                 )
-            )
 
-            logger.info(f"Rescaling scale by {ss_return_dict['downsample_factor']} after downsampling")
-            ss_return_dict["scale"] = ss_return_dict["scale"] * ss_return_dict["downsample_factor"]
+                pointmap_scale = ss_input_dict.get("pointmap_scale", None)
+                pointmap_shift = ss_input_dict.get("pointmap_shift", None)
 
-            if stage1_only:
-                logger.info("Finished!")
-                ss_return_dict["voxel"] = ss_return_dict["coords"][:, 1:] / 64 - 0.5
-                return {
-                    **ss_return_dict,
-                    "pointmap": pts.cpu().permute((1, 2, 0)),  # HxWx3
-                    "pointmap_colors": pts_colors.cpu().permute((1, 2, 0)),  # HxWx3
-                }
-         
-            coords = ss_return_dict["coords"]
+                ss_return_dict.update(
+                    self.pose_decoder(
+                        ss_return_dict,
+                        scene_scale=pointmap_scale,
+                        scene_shift=pointmap_shift,
+                    )
+                )
 
-            ## SLaT
-            slat= self.sample_slat(
-                slat_input_dict, 
-                coords,
-                inference_steps=stage2_inference_steps,
-                map_tokens = map_tokens,
-                coords_scores = coords_scores,
-                use_distillation=use_stage2_distillation,
-            )
-            
+                logger.info(
+                    f"Rescaling scale by {ss_return_dict['downsample_factor']} after downsampling"
+                )
+                ss_return_dict["scale"] = (
+                    ss_return_dict["scale"] * ss_return_dict["downsample_factor"]
+                )
+
+                if stage1_only:
+                    logger.info("Finished!")
+                    ss_return_dict["voxel"] = ss_return_dict["coords"][:, 1:] / 64 - 0.5
+                    return {
+                        **ss_return_dict,
+                        "pointmap": pts.cpu().permute((1, 2, 0)),  # HxWx3
+                        "pointmap_colors": pts_colors.cpu().permute((1, 2, 0)),  # HxWx3
+                    }
+
+                coords = ss_return_dict["coords"]
+                del pointmap
+                pointmap_dict.pop("pointmap")
+                pointmap_dict.pop("pts_color")
+                if self.layout_post_optimization_method is None or not with_layout_postprocess:
+                    ss_input_dict = None
+
+                ## SLaT
+                slat = self.sample_slat(
+                    slat_input_dict,
+                    coords,
+                    inference_steps=stage2_inference_steps,
+                    map_tokens=map_tokens,
+                    coords_scores=coords_scores,
+                    use_distillation=use_stage2_distillation,
+                )
+
+            del slat_input_dict, coords_scores
             outputs = self.decode_slat(
-                map_tokens, slat, self.decode_formats if decode_formats is None else decode_formats,
+                map_tokens,
+                slat,
+                self.decode_formats if decode_formats is None else decode_formats,
             )
-            
-            num_mesh_points = len(outputs["mesh"][0].vertices)
-            num_mesh_face = len(outputs["mesh"][0].faces)
-            num_gs_points = outputs['gaussian'][0]._xyz.shape[0]
 
+            del slat, map_tokens
             outputs = self.postprocess_slat_output(
                 outputs, with_mesh_postprocess, with_texture_baking, use_vertex_color
             )
             glb = outputs.get("glb", None)
 
             try:
-                if (
-                    with_layout_postprocess
-                    and self.layout_post_optimization_method is not None
-                ):
+                if with_layout_postprocess and self.layout_post_optimization_method is not None:
                     assert glb is not None, "require mesh to run postprocessing"
                     logger.info("Running layout post optimization method...")
-                    postprocessed_pose = self.run_post_optimization( 
+                    postprocessed_pose = self.run_post_optimization(
                         deepcopy(glb),
                         pointmap_dict["intrinsics"],
-                        ss_return_dict, 
-                        ss_input_dict, 
+                        ss_return_dict,
+                        ss_input_dict,
                     )
                     ss_return_dict.update(postprocessed_pose)
             except Exception as e:
-                logger.error(
-                    f"Error during layout post optimization: {e}", exc_info=True
-                )
+                logger.error(f"Error during layout post optimization: {e}", exc_info=True)
 
             logger.info("Finished!")
 
             return {
                 **ss_return_dict,
                 **outputs,
-                "pointmap": pts.cpu().permute((1, 2, 0)),  
-                "pointmap_colors": pts_colors.cpu().permute((1, 2, 0)), 
+                "pointmap": pts.cpu().permute((1, 2, 0)),
+                "pointmap_colors": pts_colors.cpu().permute((1, 2, 0)),
             }
 
     @staticmethod
@@ -464,12 +472,15 @@ class InferencePipelinePointMap(InferencePipeline):
             mode="bilinear",
             align_corners=False,
             antialias=True,
-        ) 
+        )
         return x.squeeze(0)
 
     def estimate_plane(self, pointmap_dict, image, ground_area_threshold=0.25, min_points=100):
-        assert image.shape[-1] == 4  
-        floor_mask = type(self)._down_sample_img(torch.from_numpy(image[..., -1]).float().unsqueeze(0))[0] > 0.5
+        assert image.shape[-1] == 4
+        floor_mask = (
+            type(self)._down_sample_img(torch.from_numpy(image[..., -1]).float().unsqueeze(0))[0]
+            > 0.5
+        )
         pts = type(self)._down_sample_img(pointmap_dict["pointmap"])
         pts_hwc = pts.cpu().permute((1, 2, 0))
 
@@ -484,7 +495,7 @@ class InferencePipelinePointMap(InferencePipeline):
             points = valid_points.numpy()
         else:
             points = np.array([]).reshape(0, 3)
-     
+
         # Calculate area coverage and check num of points
         overlap_area = estimate_plane_area(floor_mask)
         has_enough_points = len(points) >= min_points
@@ -507,4 +518,3 @@ class InferencePipelinePointMap(InferencePipeline):
             "scale": torch.tensor([[1.0, 1.0, 1.0]]),
             "rotation": torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
         }
-

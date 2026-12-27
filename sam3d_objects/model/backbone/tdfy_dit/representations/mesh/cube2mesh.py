@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+import os
 import torch
 from ...modules.sparse import SparseTensor
 from easydict import EasyDict as edict
@@ -30,8 +31,8 @@ class MeshExtractResult:
         v2 = verts[i2, :]
         face_normals = torch.cross(v1 - v0, v2 - v0, dim=-1)
         face_normals = torch.nn.functional.normalize(face_normals, dim=1)
-        # print(face_normals.min(), face_normals.max(), face_normals.shape)
-        return face_normals[:, None, :].repeat(1, 3, 1)
+
+        return face_normals[:, None, :].expand(-1, 3, -1)
 
     def comput_v_normals(self, verts, faces):
         i0 = faces[..., 0].long()
@@ -61,9 +62,7 @@ class SparseFeatures2Mesh:
         self.res = res
         self.mesh_extractor = FlexiCubes(device=device)
         self.sdf_bias = -1.0 / res
-        verts, cube = construct_dense_grid(self.res, self.device)
-        self.reg_c = cube.to(self.device)
-        self.reg_v = verts.to(self.device)
+        self.sparse_surface = os.getenv("FASTSAM3D_MESH", "sparse") != "dense"
         self.use_color = use_color
         self._calc_layout()
 
@@ -94,34 +93,31 @@ class SparseFeatures2Mesh:
     def get_layout(self, feats: torch.Tensor, name: str):
         if name not in self.layouts:
             return None
-        return feats[
-            :, self.layouts[name]["range"][0] : self.layouts[name]["range"][1]
-        ].reshape(-1, *self.layouts[name]["shape"])
+        return feats[:, self.layouts[name]["range"][0] : self.layouts[name]["range"][1]].reshape(
+            -1, *self.layouts[name]["shape"]
+        )
 
     def __call__(self, cubefeats: SparseTensor, training=False):
-        """
-        Generates a mesh based on the specified sparse voxel structures.
-        Args:
-            cube_attrs [Nx21] : Sparse Tensor attrs about cube weights
-            verts_attrs [Nx10] : [0:1] SDF [1:4] deform [4:7] color [7:10] normal
-        Returns:
-            return the success tag and ni you loss,
-        """
-        # add sdf bias to verts_attrs
+        """Extract a colored surface from the predicted sparse cube attributes."""
         coords = cubefeats.coords[:, 1:]
         feats = cubefeats.feats
 
         sdf, deform, color, weights = [
-            self.get_layout(feats, name)
-            for name in ["sdf", "deform", "color", "weights"]
+            self.get_layout(feats, name) for name in ["sdf", "deform", "color", "weights"]
         ]
-        sdf += self.sdf_bias
+        sdf = sdf + self.sdf_bias
         v_attrs = [sdf, deform, color] if self.use_color else [sdf, deform]
-        v_pos, v_attrs, reg_loss = sparse_cube2verts(
-            coords, torch.cat(v_attrs, dim=-1), training=training
-        )
-        v_attrs_d = get_dense_attrs(v_pos, v_attrs, res=self.res + 1, sdf_init=True)
-        weights_d = get_dense_attrs(coords, weights, res=self.res, sdf_init=False)
+        v_attrs = torch.cat(v_attrs, dim=-1)
+        if self.sparse_surface and not training:
+            grid, v_attrs_d, weights_d, cells, cell_ids = surface_grid(
+                coords, v_attrs, weights, self.res
+            )
+        else:
+            grid, cells = construct_dense_grid(self.res, coords.device)
+            cell_ids = None
+            v_pos, v_attrs, reg_loss = sparse_cube2verts(coords, v_attrs, training=training)
+            v_attrs_d = get_dense_attrs(v_pos, v_attrs, res=self.res + 1, sdf_init=True)
+            weights_d = get_dense_attrs(coords, weights, res=self.res, sdf_init=False)
         if self.use_color:
             sdf_d, deform_d, colors_d = (
                 v_attrs_d[..., 0],
@@ -132,13 +128,13 @@ class SparseFeatures2Mesh:
             sdf_d, deform_d = v_attrs_d[..., 0], v_attrs_d[..., 1:4]
             colors_d = None
 
-        x_nx3 = get_defomed_verts(self.reg_v, deform_d, self.res)
+        x_nx3 = get_defomed_verts(grid, deform_d, self.res)
 
-        # ⭐
         vertices, faces, L_dev, colors = self.mesh_extractor(
             voxelgrid_vertices=x_nx3,
             scalar_field=sdf_d,
-            cube_idx=self.reg_c,
+            cube_idx=cells,
+            cell_ids=cell_ids,
             resolution=self.res,
             beta=weights_d[:, :12],
             alpha=weights_d[:, 12:20],
@@ -147,9 +143,7 @@ class SparseFeatures2Mesh:
             training=training,
         )
 
-        mesh = MeshExtractResult(
-            vertices=vertices, faces=faces, vertex_attrs=colors, res=self.res
-        )
+        mesh = MeshExtractResult(vertices=vertices, faces=faces, vertex_attrs=colors, res=self.res)
         if training:
             if mesh.success:
                 reg_loss += L_dev.mean() * 0.5

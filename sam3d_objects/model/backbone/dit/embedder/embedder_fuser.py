@@ -3,9 +3,11 @@ import math
 import torch
 from loguru import logger
 from torch import nn
+from .dino import Dino
 from typing import Optional, Tuple, List, Literal, Dict
 from sam3d_objects.model.layers.llama3.ff import FeedForward
 from omegaconf import OmegaConf
+
 
 class EmbedderFuser(torch.nn.Module):
     """
@@ -38,7 +40,7 @@ class EmbedderFuser(torch.nn.Module):
             self.embedder_list = OmegaConf.to_container(embedder_list)
         else:
             self.embedder_list = embedder_list
-        
+
         self.embed_dims = 0
         self.compression_projection_multiplier = compression_projection_multiplier
         self.concate_embed_dims = 0
@@ -61,12 +63,8 @@ class EmbedderFuser(torch.nn.Module):
             idx_emb = torch.randn(max_positional_embed_idx + 1, 1, self.embed_dims)
             self.register_buffer("idx_emb", idx_emb)
         elif self.use_pos_embedding == "learned":
-            self.idx_emb = nn.Parameter(
-                torch.empty(max_positional_embed_idx + 1, self.embed_dims)
-            )
-            nn.init.normal_(
-                self.idx_emb, mean=0.0, std=1.0 / math.sqrt(self.embed_dims)
-            )
+            self.idx_emb = nn.Parameter(torch.empty(max_positional_embed_idx + 1, self.embed_dims))
+            nn.init.normal_(self.idx_emb, mean=0.0, std=1.0 / math.sqrt(self.embed_dims))
         else:
             raise NotImplementedError(f"Unknown pos embedding {self.use_pos_embedding}")
 
@@ -91,7 +89,9 @@ class EmbedderFuser(torch.nn.Module):
                 self.compression_projection_multiplier,
             )
 
-        self.drop_modalities_weight = drop_modalities_weight if drop_modalities_weight is not None else []
+        self.drop_modalities_weight = (
+            drop_modalities_weight if drop_modalities_weight is not None else []
+        )
         self.dropout_prob = dropout_prob
         self.force_drop_modalities = force_drop_modalities
 
@@ -121,96 +121,103 @@ class EmbedderFuser(torch.nn.Module):
     def _build_dropout_distribution(self, device):
         """
         Build the probability distribution for dropout configurations.
-        
+
         Returns:
             dropout_configs: List of sets containing modalities to drop
             cumsum_weights: Cumulative sum of weights for sampling
         """
         dropout_configs = []
         weights = []
-        
+
         # Add no-dropout configuration with remaining probability
         dropout_configs.append(set())
         weights.append(1.0 - self.dropout_prob)
-        
+
         # Add configured dropout patterns
         total_dropout_weight = sum(w for _, w in self.drop_modalities_weight)
-        assert total_dropout_weight > 0, "Total dropout weight must be positive when drop_modalities_weight is provided"
+        assert (
+            total_dropout_weight > 0
+        ), "Total dropout weight must be positive when drop_modalities_weight is provided"
         for modality_list, weight in self.drop_modalities_weight:
             dropout_configs.append(set(modality_list))
             # Scale weight by dropout_prob to ensure total probability sums to 1
             weights.append(self.dropout_prob * weight / total_dropout_weight)
-        
+
         # Convert weights to cumulative distribution
         weights_tensor = torch.tensor(weights, device=device)
-        
+
         was_deterministic = torch.are_deterministic_algorithms_enabled()
         torch.use_deterministic_algorithms(False)
         cumsum_weights = torch.cumsum(weights_tensor, dim=0)
         torch.use_deterministic_algorithms(was_deterministic)
-        
+
         return dropout_configs, cumsum_weights
-    
+
     def _apply_force_drop(self, kwarg_names: List[str], tokens: List[torch.Tensor]):
         if not self.force_drop_modalities:
             return tokens
-        
+
         force_drop_set = set(self.force_drop_modalities)
         result_tokens = []
-        
+
         for kwarg_name, token_tensor in zip(kwarg_names, tokens):
             # Create mask: 0 for forced drop, 1 otherwise
             mask = 0.0 if kwarg_name in force_drop_set else 1.0
             result_tokens.append(token_tensor * mask)
-        
+
         return result_tokens
-    
+
     def _dropout_modalities(self, kwarg_names: List[str], tokens: List[torch.Tensor]):
         # First apply forced drops (deterministic, always applied)
         tokens = self._apply_force_drop(kwarg_names, tokens)
-        
+
         # Then apply probabilistic dropout (only in training)
         if not self.training or self.dropout_prob <= 0 or not self.drop_modalities_weight:
             return tokens
-        
+
         batch_size = tokens[0].shape[0]
         device = tokens[0].device
-        
+
         # Build dropout configurations and sample which to use per batch element
         dropout_configs, cumsum_weights = self._build_dropout_distribution(device)
         rand_vals = torch.rand(batch_size, device=device)
         # Clamp indices to valid range (handle edge case where rand_val == 1.0)
-        config_indices = torch.searchsorted(cumsum_weights, rand_vals).clamp(max=len(dropout_configs) - 1)
-        
+        config_indices = torch.searchsorted(cumsum_weights, rand_vals).clamp(
+            max=len(dropout_configs) - 1
+        )
+
         # Apply dropout masks with vectorized operations
         result_tokens = []
         for kwarg_name, token_tensor in zip(kwarg_names, tokens):
             # Start with all ones (no dropout)
             mask = torch.ones(batch_size, dtype=token_tensor.dtype, device=device)
-            
+
             # Vectorized mask creation: check all configurations at once
             for config_idx, modalities_to_drop in enumerate(dropout_configs):
                 if kwarg_name in modalities_to_drop:
                     # Set mask to 0 for all batch elements using this configuration
                     mask[config_indices == config_idx] = 0.0
-            
+
             # Reshape mask to match token dimensions
             mask = mask.view([batch_size] + [1] * (token_tensor.ndim - 1))
             result_tokens.append(token_tensor * mask)
-        
+
         return result_tokens
 
     def forward(self, *args, **kwargs):
         tokens = []
         kwarg_names = []
-        
+
         for i, (condition_embedder, kwargs_info) in enumerate(self.embedder_list):
             # Ideally, we would batch the inputs; but that assumes same-sized inputs
             for kwarg_name, pos_group in kwargs_info:
                 if kwarg_name not in kwargs:
                     logger.warning(f"{kwarg_name} not in kwargs to condition embedder!")
                 input_cond = kwargs[kwarg_name]
-                cond_token = condition_embedder(input_cond)
+                if isinstance(condition_embedder, Dino):
+                    cond_token = condition_embedder(input_cond, input_name=kwarg_name)
+                else:
+                    cond_token = condition_embedder(input_cond)
                 if self.projection_net_hidden_dim_multiplier > 0:
                     cond_token = self.projection_nets[i](cond_token)
                 if pos_group is not None:
@@ -220,10 +227,8 @@ class EmbedderFuser(torch.nn.Module):
                     elif self.use_pos_embedding == "learned":
                         cond_token += self.idx_emb[pos_idx : pos_idx + 1, None]
                     else:
-                        raise NotImplementedError(
-                            f"Unknown pos embedding {self.use_pos_embedding}"
-                        )
-                # print(f"{kwarg_name}, {cond_token.shape}")
+                        raise NotImplementedError(f"Unknown pos embedding {self.use_pos_embedding}")
+
                 tokens.append(cond_token)
                 kwarg_names.append(kwarg_name)
 

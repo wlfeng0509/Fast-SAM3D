@@ -128,13 +128,12 @@ class SparseTransformerBase(nn.Module):
         h = self.input_layer(x)
 
 
-
         if self.pe_mode == "ape":
             h = h + self.pos_embedder(x.coords[:, 1:])
 
         h = h.type(self.dtype)
 
-        
+
         for block in self.blocks:
             h = block(h)
 
