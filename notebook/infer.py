@@ -75,15 +75,7 @@ def save_visual_ply(gs_model, path):
     PlyData([el]).write(path)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="3D GS Inference Script")
-    
-    parser.add_argument("--tag", type=str, default="hf", help="model Tag")
-    parser.add_argument("--image_path", type=str, required=True, help="image path")
-    parser.add_argument("--mask_index", type=int, default=14, help="mask index")
-    parser.add_argument("--output_dir", type=str, default="./Generate", help="ply and glb")
-    
-    parser.add_argument("--seed", type=int, default=42, help="seed")
+def add_acceleration_arguments(parser):
     #---SSG
     parser.add_argument("--ss_faster_stride", type=int, default=3)
     parser.add_argument("--ss_warmup", type=int, default=2)
@@ -105,9 +97,9 @@ def main():
     # --more
     parser.add_argument("--enable_taylor", action="store_true", help="")
     parser.add_argument("--enable_easy", action="store_true", help="")
-    args = parser.parse_args()
 
-    
+
+def load_inference(args):
     def get_enable_params(args):
         args_dict = vars(args)
         enable_params = {k: v for k, v in args_dict.items() if k.startswith("enable_")}
@@ -148,8 +140,19 @@ def main():
 
     print(f"Acceleration enabled: SS:{enable_params['enable_ss_faster']}, SLaT:{enable_params['enable_slat_token']}, Mesh:{enable_params['enable_mesh_aggregation']}")
     
-    inference = Inference(config, compile=False, args=args)
+    return Inference(config, compile=False, args=args)
 
+
+def main():
+    parser = argparse.ArgumentParser(description="3D GS Inference Script")
+    parser.add_argument("--tag", type=str, default="hf", help="model Tag")
+    parser.add_argument("--image_path", type=str, required=True, help="image path")
+    parser.add_argument("--mask_index", type=int, default=14, help="mask index")
+    parser.add_argument("--output_dir", type=str, default="./Generate", help="ply and glb")
+    parser.add_argument("--seed", type=int, default=42, help="seed")
+    add_acceleration_arguments(parser)
+    args = parser.parse_args()
+    inference = load_inference(args)
 
     # load image and mask
     image = load_image(args.image_path)
