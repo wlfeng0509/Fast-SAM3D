@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+CONDA_ROOT="${CONDA_ROOT:-/content/miniconda3}"
+ENV_PREFIX="${FASTSAM3D_ENV_PREFIX:-$CONDA_ROOT/envs/fastsam3d}"
+
+if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+  echo 'Run this script on the Linux x86-64 Colab runtime.' >&2
+  exit 1
+fi
+
+# A GPU must be visible when building the CUDA extensions.
+gpu_names=$(nvidia-smi --query-gpu=name --format=csv,noheader)
+gpu_caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader)
+gpu_major=${gpu_caps%%.*}
+if (( gpu_major >= 10 )); then
+  echo 'This checkout uses PyTorch 2.5.1 and CUDA 12.1. Select an A100 or another compatible GPU.' >&2
+  exit 1
+fi
+printf 'GPU: %s\n' "$gpu_names"
+
+if [[ ! -x "$CONDA_ROOT/bin/conda" ]]; then
+  installer=$(mktemp)
+  trap 'rm -f -- "$installer"' EXIT
+  wget --https-only -O "$installer" \
+    https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
+  bash "$installer" -b -p "$CONDA_ROOT"
+fi
+
+source "$CONDA_ROOT/etc/profile.d/conda.sh"
+if [[ ! -x "$ENV_PREFIX/bin/python" ]]; then
+  CONDA_CHANNELS=conda-forge conda env create --yes --prefix "$ENV_PREFIX" \
+    --format environment-yaml --file environments/default.yml
+fi
+conda activate "$ENV_PREFIX"
+env_python="$CONDA_PREFIX/bin/python"
+
+export CUDA_HOME="$CONDA_PREFIX"
+export MAX_JOBS="${MAX_JOBS:-2}"
+export PIP_EXTRA_INDEX_URL='https://download.pytorch.org/whl/cu121'
+export PIP_FIND_LINKS='https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.5.1_cu121.html'
+nvcc --version
+
+"$env_python" -m pip install --index-url https://download.pytorch.org/whl/cu121 \
+  torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 xformers==0.0.28.post3
+"$env_python" -c 'import torch; assert torch.cuda.is_available(), "CUDA is unavailable"; print(torch.cuda.get_device_name(0), torch.version.cuda)'
+
+"$env_python" -m pip install -e '.[inference]' 'numpy==1.26.4' 'plyfile==1.0.3' \
+  huggingface-hub ninja iopath jaxtyping 'rich>=12' \
+  'MoGe @ git+https://github.com/microsoft/MoGe.git@a8c37341bc0325ca99b9d57981cc3bb2bd3e255b'
+
+# The inference pipeline selects FlashAttention on these GPUs.
+case "$gpu_names" in
+  *A100*|*H100*|*H200*)
+    "$env_python" -m pip install \
+      'https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3%2Bcu12torch2.5cxx11abiFALSE-cp311-cp311-linux_x86_64.whl'
+    "$env_python" -c 'import flash_attn'
+    ;;
+esac
+
+"$env_python" -m pip install --no-build-isolation \
+  'pytorch3d @ git+https://github.com/facebookresearch/pytorch3d.git@75ebeeaea0908c5527e7b1e305fbc7681382db47'
+"$env_python" -m pip install --no-build-isolation \
+  'gsplat @ git+https://github.com/nerfstudio-project/gsplat.git@2323de5905d5e90e035f792fe65bad0fedd413e7'
+
+"$env_python" patching/hydra
+if ! pip_report=$("$env_python" -m pip check 2>&1); then
+  printf '%s\n' "$pip_report" >&2
+  # Allow the exact wheel-tag warnings seen for these legacy pins.
+  unexpected=$(printf '%s\n' "$pip_report" | sed -E \
+    '/^(bitsandbytes 0\.43\.0|bpy 4\.3\.0|decord 0\.6\.0) is not supported on this platform$/d')
+  [[ -n "$pip_report" && -z "$unexpected" ]] || exit 1
+fi
+
+"$env_python" -c 'from pytorch3d import _C; import gsplat, kaolin, plyfile'
+"$env_python" notebook/infer.py --help
+printf '\nFast-SAM3D environment ready: %s\n' "$ENV_PREFIX"
