@@ -276,7 +276,6 @@ class Euler_easy_slat(ODESolver):
         # Statistics
         self.skipped_steps = 0      # record how many steps were skipped
         self.total_steps_run = 0    # record how many steps ran in total
-        print(f"Real compute step indices: {self.calc_steps_list}")
         self.calc_steps_list = []
 
     # Reset function
@@ -385,7 +384,6 @@ class Euler_easy_slat(ODESolver):
     # solve_iter must be overridden to initialize state
     def solve_iter(self, dynamics_fn, x_init, times, *args, **kwargs):
         self.reset_state()
-        print(f" Total steps   : {total_steps_run}")
         
         x_t = x_init
         for t0, t1 in zip(times[:-1], times[1:]):
@@ -395,13 +393,13 @@ class Euler_easy_slat(ODESolver):
             yield x_t, t0, v
             
         real_runs = self.total_steps_run - self.skipped_steps
+        speedup = self.total_steps_run / real_runs if real_runs else 0.0
         print(f"Easy completed | total steps: {self.total_steps_run} | skipped steps: {self.skipped_steps} | real compute steps: {real_runs}")
         print(f"Real compute step indices: {self.calc_steps_list}")
-        print(f"Speedup: {self.total_steps_run / real_runs:.2f}x")
+        print(f"Speedup: {speedup:.2f}x")
 
 # Easy-version solver designed for SS
-# print("Euler_easy_ss", ret_steps, full_steps, thresh)
-
+class Euler_easy_ss(ODESolver):
     def __init__(self, thresh=1.0, ret_steps=6, full_steps=25):
         """
         Args:
@@ -453,6 +451,7 @@ class Euler_easy_slat(ODESolver):
         self.raw_cache = {} # Reuse this directly
 
         self.skipped_step_indices = []
+        self.current = {'step': 0, 'activated_steps': []}
 
 
     # Compute the mean absolute difference between two dictionaries (returns a scalar for input_change and output_change)
@@ -641,7 +640,6 @@ class Euler_easy_slat(ODESolver):
     # solve_iter must be overridden to initialize state and output statistics
     def solve_iter(self, dynamics_fn, x_init, times, *args, **kwargs):
         self.reset_state()
-        print(f" Total steps   : {total_steps_run}")
         
         x_t = x_init
         
@@ -651,10 +649,9 @@ class Euler_easy_slat(ODESolver):
             yield x_t, t0, v 
             
         # --- Statistics output section ---
-        total_steps_run = self.current['step']+1
-        computed_steps = total_steps_run - len(self.skipped_step_indices) 
-        skip_ratio = (len(self.skipped_step_indices)  / total_steps_run * 100) if total_steps_run > 0 else 0
-        speedup = (total_steps_run / computed_steps) if computed_steps > 0 else float('inf')
+        total_steps_run = self.current['step']
+        computed_steps = total_steps_run - len(self.skipped_step_indices)
+        speedup = total_steps_run / computed_steps if computed_steps else 0.0
         
         print(f"\n{'='*30}")
         print(f" Easy SS summary")
@@ -662,6 +659,6 @@ class Euler_easy_slat(ODESolver):
         print(f" Total steps   : {total_steps_run}")
         print(f" Computed steps: {computed_steps}")
         print(f" Skipped steps : {self.skipped_step_indices}")
-        print(f"Speedup: {self.total_steps_run / real_runs:.2f}x")
+        print(f"Speedup: {speedup:.2f}x")
         print(f"{'='*30}\n")
           

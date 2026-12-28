@@ -119,7 +119,6 @@ install_cuda_extension() (
 install_cuda_extension pytorch3d facebookresearch/pytorch3d 75ebeeaea0908c5527e7b1e305fbc7681382db47
 install_cuda_extension gsplat nerfstudio-project/gsplat 2323de5905d5e90e035f792fe65bad0fedd413e7
 
-"$env_python" patching/hydra
 if ! pip_report=$("$env_python" -m pip check 2>&1); then
   printf '%s\n' "$pip_report" >&2
   # Allow the exact wheel-tag warnings seen for these legacy pins.
