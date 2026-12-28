@@ -4,6 +4,7 @@ set -eo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 CONDA_ROOT="${CONDA_ROOT:-/content/miniconda3}"
 ENV_PREFIX="${FASTSAM3D_ENV_PREFIX:-$CONDA_ROOT/envs/fastsam3d}"
+unset PYTHONPATH
 
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
   echo 'Run this script on the Linux x86-64 Colab runtime.' >&2
@@ -31,7 +32,7 @@ fi
 
 source "$CONDA_ROOT/etc/profile.d/conda.sh"
 if [[ ! -x "$ENV_PREFIX/bin/python" ]]; then
-  CONDA_CHANNELS=conda-forge conda env create --yes --prefix "$ENV_PREFIX" \
+  conda create --yes --prefix "$ENV_PREFIX" --override-channels --channel conda-forge \
     --format environment-yaml --file environments/default.yml
 fi
 conda activate "$ENV_PREFIX"
