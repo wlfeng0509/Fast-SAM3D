@@ -61,10 +61,63 @@ case "$gpu_names" in
     ;;
 esac
 
-"$env_python" -m pip install --no-build-isolation \
-  'pytorch3d @ git+https://github.com/facebookresearch/pytorch3d.git@75ebeeaea0908c5527e7b1e305fbc7681382db47'
-"$env_python" -m pip install --no-build-isolation \
-  'gsplat @ git+https://github.com/nerfstudio-project/gsplat.git@2323de5905d5e90e035f792fe65bad0fedd413e7'
+wheel_cache="${FASTSAM3D_WHEEL_CACHE:-}"
+if [[ -z "$wheel_cache" && -d /content/drive/MyDrive ]]; then
+  wheel_cache=/content/drive/MyDrive/Fast-SAM3D/wheels
+fi
+if [[ -n "$wheel_cache" ]]; then
+  # A wheel filename alone does not identify its Torch or CUDA build.
+  build_tag=$("$env_python" - <<'PY'
+import os
+import platform
+import re
+import sys
+
+import torch
+
+architectures = os.environ.get("TORCH_CUDA_ARCH_LIST")
+if not architectures:
+    capabilities = {torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())}
+    architectures = "-".join(f"sm{major}{minor}" for major, minor in sorted(capabilities))
+
+libc, libc_version = platform.libc_ver()
+tag = f"{sys.implementation.cache_tag}-torch{torch.__version__}-{libc}{libc_version}-{architectures}"
+print(re.sub(r"[^A-Za-z0-9.+_-]", "_", tag))
+PY
+  )
+  wheel_cache="$wheel_cache/$build_tag"
+fi
+
+install_cuda_extension() (
+  local name="$1" repository="$2" revision="$3"
+  local requirement="$name @ git+https://github.com/$repository.git@$revision"
+  if [[ -z "$wheel_cache" ]]; then
+    "$env_python" -m pip install --verbose --no-build-isolation "$requirement"
+    return
+  fi
+
+  local cache_dir="$wheel_cache/$name-$revision"
+  mkdir -p -- "$cache_dir"
+  local wheels=("$cache_dir"/"$name"-*.whl)
+  if [[ -f "${wheels[0]}" ]]; then
+    printf 'Using cached wheel: %s\n' "${wheels[0]}"
+    "$env_python" -m pip install --no-deps "${wheels[0]}"
+    return
+  fi
+
+  local staging
+  staging=$(mktemp -d "$cache_dir/.build.XXXXXX")
+  trap 'rm -f -- "$staging"/*.whl; rmdir -- "$staging"' EXIT
+  "$env_python" -m pip wheel --verbose --no-deps --no-build-isolation \
+    --wheel-dir "$staging" "$requirement"
+  wheels=("$staging"/"$name"-*.whl)
+  "$env_python" -m pip install --no-deps "${wheels[0]}"
+  mv -- "${wheels[0]}" "$cache_dir/"
+  printf 'Saved %s wheel to %s\n' "$name" "$cache_dir"
+)
+
+install_cuda_extension pytorch3d facebookresearch/pytorch3d 75ebeeaea0908c5527e7b1e305fbc7681382db47
+install_cuda_extension gsplat nerfstudio-project/gsplat 2323de5905d5e90e035f792fe65bad0fedd413e7
 
 "$env_python" patching/hydra
 if ! pip_report=$("$env_python" -m pip check 2>&1); then
