@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
 from statistics import mean
 
@@ -14,6 +15,12 @@ from statistics import mean
 SURFACE_POINTS = 10_000
 F_SCORE_THRESHOLD = 0.05
 VOXEL_RESOLUTION = 32
+PROGRESS_PREFIX = "BENCHMARK_PROGRESS "
+
+
+def report_progress(mode, completed, total, sample=None):
+    event = {"mode": mode, "completed": completed, "total": total, "sample": sample}
+    print(PROGRESS_PREFIX + json.dumps(event), flush=True)
 
 
 def read_json(path):
@@ -114,11 +121,16 @@ def run_batch(manifest, config, batch_size):
             command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
         ) as process:
+            recent_log = deque(maxlen=25)
             for line in process.stdout:
-                print(line, end="", flush=True)
+                if line.startswith(PROGRESS_PREFIX):
+                    print(line, end="", flush=True)
+                    continue
                 log.write(line)
                 log.flush()
+                recent_log.append(line)
             if process.wait():
+                print("".join(recent_log), end="", flush=True)
                 raise RuntimeError(f"Mode {mode} dừng. Xem {log_path} rồi chạy lại với cùng RUN_NAME.")
 
 
@@ -139,6 +151,8 @@ def save_timings(run_dir, config):
 def run_mode(run_dir, config, mode, samples=None):
     samples = config["samples"] if samples is None else samples
     pending = [sample for sample in samples if not is_complete(sample_dir(run_dir, mode, sample), config["demo"])]
+    completed = len(samples) - len(pending)
+    report_progress(mode, completed, len(samples))
     if not pending:
         print(f"{mode}: {len(samples)} mẫu đã có trên Drive.")
         return
@@ -183,6 +197,7 @@ def run_mode(run_dir, config, mode, samples=None):
             (directory / "timing.json").unlink(missing_ok=True)
             (directory / "metrics.json").unlink(missing_ok=True)
             print(f"{mode} [{index}/{len(pending)} còn lại] {sample['id']}", flush=True)
+            report_progress(mode, completed, len(samples), sample["id"])
             image, mask = prepare_input(sample, config["max_image_side"], hfer_path)
             inference.get_hfer(calculate_hfer_robust(str(hfer_path)))
             torch.cuda.synchronize()
@@ -204,6 +219,8 @@ def run_mode(run_dir, config, mode, samples=None):
                 "sample_id": sample["id"], "mode": mode, "seed": config["seed"],
                 "inference_seconds": round(seconds, 6),
             })
+            completed += 1
+            report_progress(mode, completed, len(samples))
             print(f"{mode} {sample['id']}: {seconds:.2f}s", flush=True)
 
 
