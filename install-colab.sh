@@ -21,7 +21,8 @@ fi
 printf 'GPU: %s\n' "$gpu_names"
 
 if [[ ! -x "$CONDA_ROOT/bin/conda" ]]; then
-  installer=$(mktemp)
+  # Miniconda checks that its installer filename ends in .sh.
+  installer=$(mktemp --suffix=.sh)
   trap 'rm -f -- "$installer"' EXIT
   wget --https-only -O "$installer" \
     https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
