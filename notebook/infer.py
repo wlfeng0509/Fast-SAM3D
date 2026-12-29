@@ -93,6 +93,7 @@ def add_acceleration_arguments(parser):
     parser.add_argument("--enable_slat_token", action="store_true", help="")
     parser.add_argument("--enable_mesh_aggregation", action="store_true", help="")
     parser.add_argument("--enable_acceleration", action="store_true", help="")
+    parser.add_argument("--ss-int8", action="store_true", help="Store dense SS transformer weights as INT8")
 
     # --more
     parser.add_argument("--enable_taylor", action="store_true", help="")
@@ -123,6 +124,8 @@ def load_inference(args):
     enable_params = get_enable_params(args)
     config = OmegaConf.load(config_path) 
     config.workspace_dir = os.path.dirname(config_path)
+    if args.ss_int8:
+        config.ss_int8 = True
 
     if enable_params['enable_ss_faster']:
         config['ss_generator_config_path'] =  "ss_generator_faster.yaml" 

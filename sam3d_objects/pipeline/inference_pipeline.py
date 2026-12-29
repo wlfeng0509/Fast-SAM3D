@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+from contextlib import nullcontext
 import os
 import sys
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -104,10 +105,12 @@ class InferencePipeline:
         compile_model=False, 
         slat_mean=SLAT_MEAN,
         slat_std=SLAT_STD,
+        ss_int8=False,
     ):
         self.rendering_engine = rendering_engine
         self.device = torch.device(device)
         self.compile_model = compile_model
+        self.ss_int8 = ss_int8
         logger.info(f"self.device: {self.device}")
         logger.info(f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES', None)}")
         logger.info(f"Actually using GPU: {torch.cuda.current_device()}")
@@ -283,11 +286,13 @@ class InferencePipeline:
         state_dict_fn=None,
         state_dict_key="state_dict",
         device="cuda", 
+        model_transform=None,
     ):
-        model = instantiate(config)
+        with torch.device("cpu") if model_transform is not None else nullcontext():
+            model = instantiate(config)
 
         if ckpt_path.endswith(".safetensors"):
-            state_dict = load_file(ckpt_path, device="cuda")
+            state_dict = load_file(ckpt_path, device="cpu" if model_transform is not None else "cuda")
             if state_dict_fn is not None:
                 state_dict = state_dict_fn(state_dict)
             model.load_state_dict(state_dict, strict=False)
@@ -304,6 +309,9 @@ class InferencePipeline:
                 state_dict_key=state_dict_key,
                 state_dict_fn=state_dict_fn,
             )
+        if model_transform is not None:
+            count = model_transform(model)
+            logger.info(f"SS weight-only INT8: converted {count} linear layers before device transfer")
         model = model.to(device)
 
         return model
@@ -329,12 +337,18 @@ class InferencePipeline:
         state_dict_prefix_func = filter_and_remove_prefix_state_dict_fn(
             "_base_models.generator."
         )
+        model_transform = None
+        if self.ss_int8:
+            from sam3d_objects.model.ss_quantization import quantize_ss_transformer
+
+            model_transform = quantize_ss_transformer
 
         return self.instantiate_and_load_from_pretrained(
             config,
             os.path.join(self.workspace_dir, ss_generator_ckpt_path),
             state_dict_fn=state_dict_prefix_func,
             device=self.device,
+            model_transform=model_transform,
         )
 
     def init_slat_generator(self, slat_generator_config_path, slat_generator_ckpt_path):

@@ -15,6 +15,7 @@ from statistics import mean
 SURFACE_POINTS = 10_000
 F_SCORE_THRESHOLD = 0.05
 VOXEL_RESOLUTION = 32
+BYTES_PER_MIB = 1024**2
 PROGRESS_PREFIX = "BENCHMARK_PROGRESS "
 
 
@@ -36,7 +37,7 @@ def write_json(path, value):
 
 def write_csv(path, rows):
     with path.open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(file, fieldnames=list(dict.fromkeys(key for row in rows for key in row)))
         writer.writeheader()
         writer.writerows(rows)
 
@@ -174,6 +175,7 @@ def run_mode(run_dir, config, mode, samples=None):
     torch.hub.set_dir(config["hub_dir"])
     from infer import add_acceleration_arguments, load_inference, save_visual_ply
     from fft.fft2d import calculate_hfer_robust
+    from sam3d_objects.model.ss_quantization import WeightOnlyInt8Linear
 
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--tag", default=config["tag"])
@@ -181,6 +183,15 @@ def run_mode(run_dir, config, mode, samples=None):
     args = parser.parse_args(config["modes"][mode])
     inference = load_inference(args)
     inference.get_params(args)
+    ss_generator = inference._pipeline.models["ss_generator"]
+    ss_bytes = sum(tensor.numel() * tensor.element_size() for tensor in ss_generator.parameters())
+    ss_bytes += sum(tensor.numel() * tensor.element_size() for tensor in ss_generator.buffers())
+    config_metrics = {
+        "ss_generator_mib": round(ss_bytes / BYTES_PER_MIB, 3),
+        "ss_int8_layers": sum(isinstance(layer, WeightOnlyInt8Linear) for layer in ss_generator.modules()),
+    }
+    if args.ss_int8 and not config_metrics["ss_int8_layers"]:
+        raise RuntimeError("SS INT8 was requested but no quantized layers are active")
 
     with tempfile.TemporaryDirectory() as scratch:
         hfer_path = Path(scratch) / "masked.png"
@@ -201,10 +212,13 @@ def run_mode(run_dir, config, mode, samples=None):
             image, mask = prepare_input(sample, config["max_image_side"], hfer_path)
             inference.get_hfer(calculate_hfer_robust(str(hfer_path)))
             torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            allocated_before = torch.cuda.memory_allocated()
             started = time.perf_counter()
             output = inference(image, mask, seed=config["seed"])
             torch.cuda.synchronize()
             seconds = time.perf_counter() - started
+            peak_allocated = torch.cuda.max_memory_allocated()
 
             with tempfile.TemporaryDirectory(prefix=".output-", dir=directory) as staging:
                 glb = Path(staging) / "splat-faster-0.glb"
@@ -218,6 +232,9 @@ def run_mode(run_dir, config, mode, samples=None):
             write_json(directory / "timing.json", {
                 "sample_id": sample["id"], "mode": mode, "seed": config["seed"],
                 "inference_seconds": round(seconds, 6),
+                "pre_inference_allocated_mib": round(allocated_before / BYTES_PER_MIB, 3),
+                "peak_inference_allocated_mib": round(peak_allocated / BYTES_PER_MIB, 3),
+                **config_metrics,
             })
             completed += 1
             report_progress(mode, completed, len(samples))
@@ -310,7 +327,7 @@ def score_mesh(predicted_path, target_mesh, target_points, seed):
 def evaluate(run_dir, config):
     complete = [sample for sample in config["samples"] if sample_is_complete(run_dir, config, sample)]
     if not complete:
-        raise RuntimeError("Chưa có mẫu nào hoàn tất cả baseline và fast. Hãy chạy cell 5.")
+        raise RuntimeError("Chưa có mẫu nào hoàn tất tất cả cấu hình. Hãy chạy cell 5.")
     print(f"Tổng hợp {len(complete)}/{len(config['samples'])} mẫu đã hoàn tất.", flush=True)
 
     from trimesh.sample import sample_surface
@@ -331,26 +348,50 @@ def evaluate(run_dir, config):
             rows.append({**read_json(directory / "timing.json"), **read_json(directory / "metrics.json")})
 
     write_csv(run_dir / "metrics_per_sample.csv", rows)
-    baseline = [row["inference_seconds"] for row in rows if row["mode"] == "baseline"]
-    summary = []
-    for mode in config["modes"]:
-        group = [row for row in rows if row["mode"] == mode]
-        averages = {key: mean(row[key] for row in group) for key in (
-            "inference_seconds", "chamfer_distance", "f1_at_0_05", "volumetric_iou",
-        )}
-        summary.append({
-            "mode": mode, "samples": len(group), **averages,
-            "speedup_vs_baseline": mean(baseline) / averages["inference_seconds"] if baseline else "",
-        })
+    summary = summarize_metrics(rows, config["modes"])
     write_csv(run_dir / "summary.csv", summary)
     print((run_dir / "summary.csv").read_text(encoding="utf-8"))
+
+
+def summarize_metrics(rows, modes):
+    averages = {}
+    for mode in modes:
+        group = [row for row in rows if row["mode"] == mode]
+        averages[mode] = {"samples": len(group)}
+        for key in (
+            "inference_seconds", "chamfer_distance", "f1_at_0_05", "volumetric_iou",
+            "pre_inference_allocated_mib", "peak_inference_allocated_mib",
+            "ss_generator_mib", "ss_int8_layers",
+        ):
+            if all(key in row for row in group):
+                averages[mode][key] = mean(row[key] for row in group)
+        if "peak_inference_allocated_mib" in averages[mode]:
+            averages[mode]["max_inference_allocated_mib"] = max(
+                row["peak_inference_allocated_mib"] for row in group
+            )
+
+    summary = []
+    for mode, values in averages.items():
+        reference_mode = {"baseline_int8": "baseline", "fast_int8": "fast"}.get(mode, "baseline")
+        reference = averages.get(reference_mode, {})
+        baseline_seconds = averages.get("baseline", {}).get("inference_seconds")
+        peak_key = "peak_inference_allocated_mib"
+        summary.append({
+            "mode": mode, **values,
+            "speedup_vs_baseline": baseline_seconds / values["inference_seconds"] if baseline_seconds else "",
+            "reference_mode": reference_mode if reference else "",
+            "speedup_vs_reference": reference["inference_seconds"] / values["inference_seconds"] if reference else "",
+            "peak_mib_delta_vs_reference": values[peak_key] - reference[peak_key]
+            if peak_key in values and peak_key in reference else "",
+        })
+    return summary
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("action", choices=("batch", "run", "evaluate"))
-    parser.add_argument("--mode", choices=("baseline", "fast"))
+    parser.add_argument("--mode")
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--sample-range", nargs=2, type=int, metavar=("START", "STOP"))
     args = parser.parse_args()
